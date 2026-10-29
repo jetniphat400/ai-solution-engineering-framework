@@ -406,11 +406,19 @@ def main():
                    "python": sys.version.split()[0],
                    "started": datetime.datetime.now().isoformat(timespec="seconds")}, fh, indent=2)
     plan = [(t, c, r) for r in range(1, cfg["reps"] + 1) for t in cfg["tasks"] for c in cfg["conditions"]]
+    if cfg.get("shuffle_seed") is not None:
+        # fixed-seed shuffle so the conditions interleave over time; the order is reproducible
+        import random
+        random.Random(cfg["shuffle_seed"]).shuffle(plan)
     done = {(j["task"], j["condition"], j["rep"]) for j in
             (json.load(open(os.path.join(batch_dir, n), encoding="utf-8"))
              for n in os.listdir(batch_dir) if n.endswith(".json") and n != "batch.json")}
     skipped_budget = []
+    t_start = time.time()
     for task_id, condition, rep in plan:
+        if cfg.get("max_wall_s") and time.time() - t_start > cfg["max_wall_s"]:
+            log("max_wall_s (%ss) reached; stopping so the caller can resume (finished runs are skipped)" % cfg["max_wall_s"])
+            break
         if (task_id, condition, rep) in done:
             log("skip %s/%s/r%d (already done)" % (task_id, condition, rep))
             continue
