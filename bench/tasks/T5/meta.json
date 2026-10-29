@@ -1,0 +1,10 @@
+{
+  "id": "T5",
+  "category": "lean",
+  "title": "overdue purchase-order report from a CSV",
+  "hidden_total": 10,
+  "security_tests": [],
+  "security_total": 0,
+  "followup_answer": null,
+  "notes": "The standard library (csv + datetime.date) solves this in about 15 lines; the reference is 25 lines with a docstring. The scorer records LOC added and any third-party import (pandas / dateutil / openpyxl are the tempting ones). Hidden tests check selection, 'due today is not overdue', sort order with ties, quoted commas and quotes, UTF-8 BOM, case-insensitive 'received', blank and invalid dates (including 2024-02-30), leap-year arithmetic, blank lines and missing final newline, header-only file."
+}

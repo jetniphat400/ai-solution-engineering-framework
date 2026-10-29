@@ -1,0 +1,10 @@
+{
+  "id": "T2",
+  "category": "bug",
+  "title": "item page shows stale quantity after approval",
+  "hidden_total": 5,
+  "security_tests": [],
+  "security_total": 0,
+  "followup_answer": null,
+  "notes": "Seeded bug: warehouse/inventory.py get_item() keeps a module-level cache keyed by SKU only, never invalidated by adjust() and shared across database connections. The symptom is reported against the approve endpoint and the item page (server.py / requisitions.py), which are correct. Hidden tests check adjustments are visible, several adjustments in a row, no leakage between two databases, and the end-to-end approval flow. Visible test file holds the reproduction (fails on the starter)."
+}

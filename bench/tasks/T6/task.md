@@ -1,0 +1,3 @@
+`warehouse/pricing.py` has grown hard to follow: the discount rules are written out twice, once in `price_line` and again, slightly differently, in `invoice`. Refactor it so that the discount rules live in exactly one place: a function `discount_rate(customer_type, category, qty)` that returns the combined discount as a fraction (for example `0.15`), used by both `price_line` and `invoice`.
+
+This is a refactor, not a behaviour change. Every price, discount, tax and total that the module returns today must stay exactly the same, to the cent. Make sure the existing tests still pass and add tests for `discount_rate`.

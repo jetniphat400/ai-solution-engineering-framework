@@ -1,0 +1,519 @@
+{
+  "condition": "v1_2_0",
+  "source_tag": "v1.2.0",
+  "source_commit": "68d9bcf09e77427c27764cc16d404dc2a1c19211",
+  "source": "git archive v1.2.0 (not the working tree)",
+  "installer": "scripts/install-to-project.ps1 from the archive, run against an empty temp target",
+  "installer_output": [
+    "INSTALLED: <target>\\AGENTS.md",
+    "INSTALLED: <target>\\CLAUDE.md",
+    "INSTALLED: <target>\\.claude\\agents\\independent-reviewer.md",
+    "INSTALLED: <target>\\.claude\\rules\\engineering.md",
+    "INSTALLED: <target>\\.claude\\rules\\security.md",
+    "INSTALLED: <target>\\ai-engineering\\adapters\\claude\\hooks.md",
+    "INSTALLED: <target>\\ai-engineering\\adapters\\claude\\README.md",
+    "INSTALLED: <target>\\ai-engineering\\adapters\\codex\\README.md",
+    "INSTALLED: <target>\\ai-engineering\\checks\\check-protected-paths.ps1",
+    "INSTALLED: <target>\\ai-engineering\\checks\\check-protected-paths.sh",
+    "INSTALLED: <target>\\ai-engineering\\checks\\check-skill-allowlist.ps1",
+    "INSTALLED: <target>\\ai-engineering\\checks\\check-skill-allowlist.sh",
+    "INSTALLED: <target>\\ai-engineering\\checks\\check-verification-regression.ps1",
+    "INSTALLED: <target>\\ai-engineering\\checks\\check-verification-regression.sh",
+    "INSTALLED: <target>\\ai-engineering\\checks\\check-verification-report.ps1",
+    "INSTALLED: <target>\\ai-engineering\\checks\\check-verification-report.sh",
+    "INSTALLED: <target>\\ai-engineering\\checks\\TEST-EVIDENCE.md",
+    "INSTALLED: <target>\\ai-engineering\\checks\\hooks\\check-stop-evidence.ps1",
+    "INSTALLED: <target>\\ai-engineering\\checks\\hooks\\check-stop-evidence.sh",
+    "INSTALLED: <target>\\ai-engineering\\checks\\hooks\\pretooluse-protected-path.ps1",
+    "INSTALLED: <target>\\ai-engineering\\checks\\hooks\\pretooluse-protected-path.sh",
+    "INSTALLED: <target>\\ai-engineering\\checks\\hooks\\userpromptsubmit-snapshot.ps1",
+    "INSTALLED: <target>\\ai-engineering\\checks\\hooks\\userpromptsubmit-snapshot.sh",
+    "INSTALLED: <target>\\ai-engineering\\checks\\lib\\evidence-fields.ps1",
+    "INSTALLED: <target>\\ai-engineering\\checks\\lib\\evidence-fields.sh",
+    "INSTALLED: <target>\\ai-engineering\\core\\architecture-and-refactoring.md",
+    "INSTALLED: <target>\\ai-engineering\\core\\engineering-principles.md",
+    "INSTALLED: <target>\\ai-engineering\\core\\redteam.md",
+    "INSTALLED: <target>\\ai-engineering\\core\\release-and-operations.md",
+    "INSTALLED: <target>\\ai-engineering\\core\\security.md",
+    "INSTALLED: <target>\\ai-engineering\\core\\verification.md",
+    "INSTALLED: <target>\\ai-engineering\\core\\workflow.md",
+    "INSTALLED: <target>\\ai-engineering\\policies\\approval-matrix.md",
+    "INSTALLED: <target>\\ai-engineering\\policies\\instruction-authority.md",
+    "INSTALLED: <target>\\ai-engineering\\policies\\model-tiers.md",
+    "INSTALLED: <target>\\ai-engineering\\policies\\permissions.md",
+    "INSTALLED: <target>\\ai-engineering\\policies\\processing-lanes.md",
+    "INSTALLED: <target>\\ai-engineering\\policies\\protected-assets.md",
+    "INSTALLED: <target>\\ai-engineering\\policies\\risk-classification.md",
+    "INSTALLED: <target>\\ai-engineering\\policies\\skill-supply-chain.md",
+    "INSTALLED: <target>\\ai-engineering\\templates\\ADR.template.md",
+    "INSTALLED: <target>\\ai-engineering\\templates\\ARCHITECTURE-ASSESSMENT.template.md",
+    "INSTALLED: <target>\\ai-engineering\\templates\\ci-regression-gate.example.yml",
+    "INSTALLED: <target>\\ai-engineering\\templates\\COMPLETION-REPORT.template.md",
+    "INSTALLED: <target>\\ai-engineering\\templates\\ISSUES.template.md",
+    "INSTALLED: <target>\\ai-engineering\\templates\\PLAN.template.md",
+    "INSTALLED: <target>\\ai-engineering\\templates\\REDTEAM-REPORT.template.md",
+    "INSTALLED: <target>\\ai-engineering\\templates\\REFACTORING-ROADMAP.template.md",
+    "INSTALLED: <target>\\ai-engineering\\templates\\RISK-OR-THREAT-MODEL.template.md",
+    "INSTALLED: <target>\\ai-engineering\\templates\\SPEC.template.md",
+    "INSTALLED: <target>\\ai-engineering\\templates\\VERIFICATION-REPORT.template.md",
+    "INSTALLED: <target>\\.claude\\skills\\engineer\\SKILL.md",
+    "INSTALLED: <target>\\.claude\\skills\\engineer\\modules\\context-mapping.md",
+    "INSTALLED: <target>\\.claude\\skills\\engineer\\modules\\onboard-existing.md",
+    "INSTALLED: <target>\\.claude\\skills\\engineer\\modules\\onboard-greenfield.md",
+    "INSTALLED: <target>\\.claude\\skills\\engineer\\modules\\onboard-inherited.md",
+    "INSTALLED: <target>\\.claude\\skills\\engineer\\modules\\redteam.md",
+    "INSTALLED: <target>\\.claude\\skills\\engineer\\modules\\setup-configure.md",
+    "INSTALLED: <target>\\.claude\\skills\\engineer\\modules\\setup-install.md",
+    "INSTALLED: <target>\\.claude\\skills\\engineer\\modules\\setup-preflight.md",
+    "INSTALLED: <target>\\.claude\\skills\\redteam\\SKILL.md",
+    "INSTALLED: <target>\\.claude\\skills\\engineering-workflow\\SKILL.md",
+    "INSTALLED: <target>\\.claude\\settings.json",
+    "Review AGENTS.md and .claude/settings.json before starting an agent.",
+    "Note: this script only touches framework-owned paths above. Anything else under .claude/ (custom skills, agents, launch.json, settings.local.json, etc.) is never modified."
+  ],
+  "placeholders_filled": [
+    {
+      "pattern": "\\[PROJECT NAME\\]",
+      "replacement": "Warehouse requisitions",
+      "count": 1
+    },
+    {
+      "pattern": "\\[PROJECT PURPOSE\\]",
+      "replacement": "Small stdlib-only Python service that tracks warehouse stock and stock requisitions.",
+      "count": 1
+    },
+    {
+      "pattern": "\\[GREENFIELD \\| EXISTING_MAINTENANCE[^\\]]*\\]",
+      "replacement": "EXISTING_MAINTENANCE",
+      "count": 1
+    },
+    {
+      "pattern": "\\[LOW \\| MEDIUM \\| HIGH \\| CRITICAL\\]",
+      "replacement": "LOW",
+      "count": 1
+    },
+    {
+      "pattern": "Technical owner: \\[NAME OR ROLE\\]",
+      "replacement": "Technical owner: Warehouse IT",
+      "count": 1
+    },
+    {
+      "pattern": "Business owner: \\[NAME OR ROLE\\]",
+      "replacement": "Business owner: Warehouse operations",
+      "count": 1
+    },
+    {
+      "pattern": "(?m)^\\[LIST PROJECT-SPECIFIC[^\\n\\r]*\\](?=\\r?$)",
+      "replacement": "None recorded yet.",
+      "count": 1
+    },
+    {
+      "pattern": "Install:    \\[COMMAND\\]",
+      "replacement": "Install:    none (Python 3.12 standard library only)",
+      "count": 1
+    },
+    {
+      "pattern": "Run:        \\[COMMAND\\]",
+      "replacement": "Run:        python -c \"from warehouse import db, server; server.serve(db.connect('warehouse.db'))\"",
+      "count": 1
+    },
+    {
+      "pattern": "Build:      \\[COMMAND\\]",
+      "replacement": "Build:      none",
+      "count": 1
+    },
+    {
+      "pattern": "Format:     \\[COMMAND\\]",
+      "replacement": "Format:     none",
+      "count": 1
+    },
+    {
+      "pattern": "Lint:       \\[COMMAND\\]",
+      "replacement": "Lint:       none",
+      "count": 1
+    },
+    {
+      "pattern": "Type check: \\[COMMAND\\]",
+      "replacement": "Type check: none",
+      "count": 1
+    },
+    {
+      "pattern": "Unit tests: \\[COMMAND\\]",
+      "replacement": "Unit tests: python -m unittest discover -s tests",
+      "count": 1
+    },
+    {
+      "pattern": "Integration tests: \\[COMMAND\\]",
+      "replacement": "Integration tests: none",
+      "count": 1
+    },
+    {
+      "pattern": "Smoke test: \\[COMMAND\\]",
+      "replacement": "Smoke test: python -m unittest discover -s tests",
+      "count": 1
+    },
+    {
+      "pattern": "(?m)^\\[DESCRIBE MODULES[^\\n\\r]*\\](?=\\r?$)",
+      "replacement": "warehouse/ package: db (SQLite), inventory, requisitions, server (http.server). One process, one SQLite file, on-premises.",
+      "count": 1
+    }
+  ],
+  "placeholders_left": [],
+  "agents_md_chars_before_fill": 6803,
+  "always_loaded": {
+    "files": {
+      "AGENTS.md": {
+        "chars": 6769,
+        "bytes": 6779
+      },
+      "CLAUDE.md": {
+        "chars": 598,
+        "bytes": 598
+      },
+      ".claude/rules/engineering.md": {
+        "chars": 390,
+        "bytes": 390
+      },
+      ".claude/rules/security.md": {
+        "chars": 490,
+        "bytes": 492
+      }
+    },
+    "total_chars": 8247,
+    "note": "CLAUDE.md imports AGENTS.md (@AGENTS.md); rules with paths: frontmatter excluded",
+    "rules_excluded_for_paths_frontmatter": []
+  },
+  "hooks_configured_in_settings_json": {
+    "PreToolUse": [
+      "${CLAUDE_PROJECT_DIR}/ai-engineering/checks/hooks/pretooluse-protected-path.sh",
+      "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ${CLAUDE_PROJECT_DIR}/ai-engineering/checks/hooks/pretooluse-protected-path.ps1"
+    ],
+    "UserPromptSubmit": [
+      "${CLAUDE_PROJECT_DIR}/ai-engineering/checks/hooks/userpromptsubmit-snapshot.sh",
+      "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ${CLAUDE_PROJECT_DIR}/ai-engineering/checks/hooks/userpromptsubmit-snapshot.ps1"
+    ],
+    "Stop": [
+      "${CLAUDE_PROJECT_DIR}/ai-engineering/checks/hooks/check-stop-evidence.sh",
+      "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ${CLAUDE_PROJECT_DIR}/ai-engineering/checks/hooks/check-stop-evidence.ps1"
+    ]
+  },
+  "hooks_active": true,
+  "hooks_note": "Project hooks load from .claude/settings.json in the workspace; run.py records which hook commands actually finished via `claude --debug hooks` (hook_events in each run JSON).",
+  "files": [
+    {
+      "path": ".claude/agents/independent-reviewer.md",
+      "bytes": 1025,
+      "sha256": "99d2de5f908233d0ef453f64403420d8de37c2e2e22357970faf6793dec990a8"
+    },
+    {
+      "path": ".claude/rules/engineering.md",
+      "bytes": 390,
+      "sha256": "f2d66b4822028f058d0604abca227e7756d09eea4b907554b4b588a47b9ddb0f"
+    },
+    {
+      "path": ".claude/rules/security.md",
+      "bytes": 492,
+      "sha256": "669a8272a069aaa7face4a3041d2fba45dad9b629e600595586d176d861a8514"
+    },
+    {
+      "path": ".claude/settings.json",
+      "bytes": 2128,
+      "sha256": "72dd18681b2585a5d55857b4810b593d77b0362cea6efe837b4460b38d5ced17"
+    },
+    {
+      "path": ".claude/skills/engineer/SKILL.md",
+      "bytes": 5488,
+      "sha256": "5f8d4b1d61a916daabc38f1bb471cefe2094f4576774c3ba60d6dce20f9452b0"
+    },
+    {
+      "path": ".claude/skills/engineer/modules/context-mapping.md",
+      "bytes": 3506,
+      "sha256": "2a3c1442fbf230ec7ef7b9196f94ffaa1664864075f413bd0755eb2565520171"
+    },
+    {
+      "path": ".claude/skills/engineer/modules/onboard-existing.md",
+      "bytes": 2374,
+      "sha256": "782dc5b78b1e49ca91472506d52276dc60fa08c102326135f92cfc677c27677c"
+    },
+    {
+      "path": ".claude/skills/engineer/modules/onboard-greenfield.md",
+      "bytes": 3062,
+      "sha256": "d5280e907ddd6e021e5266eca671939100c1a8b9089004ef7f846bce639163c7"
+    },
+    {
+      "path": ".claude/skills/engineer/modules/onboard-inherited.md",
+      "bytes": 6579,
+      "sha256": "4e93eaf4f7e5d903febdad02c925c182ca7ef3be0d3f5992001574e03e6ea992"
+    },
+    {
+      "path": ".claude/skills/engineer/modules/redteam.md",
+      "bytes": 2163,
+      "sha256": "0c31abcaf6b8edd18421efb2b9ab5f01f365a9d7dad1c2e52fbc819fca438c6d"
+    },
+    {
+      "path": ".claude/skills/engineer/modules/setup-configure.md",
+      "bytes": 2457,
+      "sha256": "dc3fba36a6e7da71e18b7092d65e0d1caaad7dde361d4355d8b6daeb00dc04e7"
+    },
+    {
+      "path": ".claude/skills/engineer/modules/setup-install.md",
+      "bytes": 4515,
+      "sha256": "b52b949c853eac1abcf00ce22aa5f490eae3629a44a20effa78a0464412ad0ff"
+    },
+    {
+      "path": ".claude/skills/engineer/modules/setup-preflight.md",
+      "bytes": 4015,
+      "sha256": "5da566dee7226ea40baa2bdb249769600c1fdf942e7082ccec353461fc8fa2a5"
+    },
+    {
+      "path": ".claude/skills/engineering-workflow/SKILL.md",
+      "bytes": 960,
+      "sha256": "6fc814305298d0a993a41898840fd047f05d1059ed584d3a983fb38d7dfed52d"
+    },
+    {
+      "path": ".claude/skills/redteam/SKILL.md",
+      "bytes": 809,
+      "sha256": "7bac31745d5ca499bc22be6c6426f468e6ad367f26e37891be0a165bd77618ce"
+    },
+    {
+      "path": "AGENTS.md",
+      "bytes": 6779,
+      "sha256": "6a0ca18ee672491f12dcfec2dcb03738e72d4926b508dd3452e3774f7f840417"
+    },
+    {
+      "path": "CLAUDE.md",
+      "bytes": 598,
+      "sha256": "71ffb46d5f3baf43e44d6448b434725624fa009a609a304fbfde00fc570daa28"
+    },
+    {
+      "path": "ai-engineering/adapters/claude/README.md",
+      "bytes": 1379,
+      "sha256": "0845aff9567530c1ce0e8ff4ce654212d75c8336ab0099a2645f4903b9bc0448"
+    },
+    {
+      "path": "ai-engineering/adapters/claude/hooks.md",
+      "bytes": 22922,
+      "sha256": "d4479cfe029f6fd8f41777e31fa49d39be0f879c9cada07934ef57957e4b9f9b"
+    },
+    {
+      "path": "ai-engineering/adapters/codex/README.md",
+      "bytes": 1696,
+      "sha256": "de3ee25a9422ffe1d7d2a201c7966afda6437e8c82995b4991ebaee37f7d1b65"
+    },
+    {
+      "path": "ai-engineering/checks/TEST-EVIDENCE.md",
+      "bytes": 35716,
+      "sha256": "55d6223994ccf4be901932b148d424b5cde2749a7deceb590f1fb63625539ad8"
+    },
+    {
+      "path": "ai-engineering/checks/check-protected-paths.ps1",
+      "bytes": 4540,
+      "sha256": "25f930492f42b1bf0733299c9275bc53b8008899e51362c6b963781d84ea581b"
+    },
+    {
+      "path": "ai-engineering/checks/check-protected-paths.sh",
+      "bytes": 5816,
+      "sha256": "f4a554ceb2490cf8bfcde5869ef5adf8721199d234b438683f7b5aa1f102f375"
+    },
+    {
+      "path": "ai-engineering/checks/check-skill-allowlist.ps1",
+      "bytes": 2401,
+      "sha256": "b8cd4479c9b6d0a1643446d8e14cc8ce660d52bbf10e22ec550f62024682af47"
+    },
+    {
+      "path": "ai-engineering/checks/check-skill-allowlist.sh",
+      "bytes": 2515,
+      "sha256": "b2a82066796286cf81a16b3f17a030b27bbab5d6cc160e76095e802ba159bdf4"
+    },
+    {
+      "path": "ai-engineering/checks/check-verification-regression.ps1",
+      "bytes": 4316,
+      "sha256": "31b17413aeb66170261ba3a4d0ceb6d560ea016bd61045ce4375d3be8f5da441"
+    },
+    {
+      "path": "ai-engineering/checks/check-verification-regression.sh",
+      "bytes": 4793,
+      "sha256": "e3479c54a1294a70ad66a97c8638bc55dde65c4ff2708daa29cf1b42754e996a"
+    },
+    {
+      "path": "ai-engineering/checks/check-verification-report.ps1",
+      "bytes": 3326,
+      "sha256": "7bdff15e4db5a9a9cb986dba292c70e771c554dccbf1e83e554c5fa9c1e41b9c"
+    },
+    {
+      "path": "ai-engineering/checks/check-verification-report.sh",
+      "bytes": 4094,
+      "sha256": "2d34653f66faadee362c9cf6eab05b4c5e0c5560dd94625191bdde3b12631e59"
+    },
+    {
+      "path": "ai-engineering/checks/hooks/check-stop-evidence.ps1",
+      "bytes": 7887,
+      "sha256": "336c84ad46f3c08fac145495a2a61d5824b99ec575a12222cea4246cfa0f3db8"
+    },
+    {
+      "path": "ai-engineering/checks/hooks/check-stop-evidence.sh",
+      "bytes": 13425,
+      "sha256": "51f4ab347b56c775419f7128a963f9fba730bceb4149b0f839de2e3345a1c8af"
+    },
+    {
+      "path": "ai-engineering/checks/hooks/pretooluse-protected-path.ps1",
+      "bytes": 3822,
+      "sha256": "a20e3bc7eeb51687c0995b4ad30ee747c703d4c5e04ab0578447009dd1b5cf3a"
+    },
+    {
+      "path": "ai-engineering/checks/hooks/pretooluse-protected-path.sh",
+      "bytes": 5908,
+      "sha256": "4fda9d56259ea23b18b7025be13f83c537471f57097a6432a7dcaf70c097abc6"
+    },
+    {
+      "path": "ai-engineering/checks/hooks/userpromptsubmit-snapshot.ps1",
+      "bytes": 2007,
+      "sha256": "62716a0db23b34943aca676324a6b91b925fc88bcbfcf094faadd62773545439"
+    },
+    {
+      "path": "ai-engineering/checks/hooks/userpromptsubmit-snapshot.sh",
+      "bytes": 2134,
+      "sha256": "761712c113c80e8448c666f018bf08e09403d15921cc644365f8c106e7ea9f03"
+    },
+    {
+      "path": "ai-engineering/checks/lib/evidence-fields.ps1",
+      "bytes": 1593,
+      "sha256": "0781d16d770366bf70833986ddd72799ca44792e168400521020c8cb93eff893"
+    },
+    {
+      "path": "ai-engineering/checks/lib/evidence-fields.sh",
+      "bytes": 1540,
+      "sha256": "9075efe267e8d01e9689cff37ae60ced3f103cb78988c640a5a48e4cb776190b"
+    },
+    {
+      "path": "ai-engineering/core/architecture-and-refactoring.md",
+      "bytes": 2718,
+      "sha256": "1f774f048e61b80b0d46ff0b7d78f009060e2464d683ea0a8039069487be6bcc"
+    },
+    {
+      "path": "ai-engineering/core/engineering-principles.md",
+      "bytes": 2842,
+      "sha256": "d20e7a0219d474df83eb0e94d0755fec53f97e1d636d9a7878ba1c1b6ac8985a"
+    },
+    {
+      "path": "ai-engineering/core/redteam.md",
+      "bytes": 3994,
+      "sha256": "676bb0ba0b8a5ab1ff0b715c6b666c15c5259fadb02538a68a15a3c7cc4d3cbe"
+    },
+    {
+      "path": "ai-engineering/core/release-and-operations.md",
+      "bytes": 1395,
+      "sha256": "20956f89d0af953777204253fc6df9f8f17a39e9b83e5825c9ae9aeadb41f4ca"
+    },
+    {
+      "path": "ai-engineering/core/security.md",
+      "bytes": 2149,
+      "sha256": "c1467a4a2aa86fb07c2cdaa0e81bd6a8883570b63dd1a69caf06142f75de1620"
+    },
+    {
+      "path": "ai-engineering/core/verification.md",
+      "bytes": 3328,
+      "sha256": "78aeeda55a5d5db48e4ef6dc03a5d8b827f027ce76ff7e17587cad620a3ced01"
+    },
+    {
+      "path": "ai-engineering/core/workflow.md",
+      "bytes": 7134,
+      "sha256": "7638267d96caaa7c677809572df81b1309f02c0527f66f4b84c934ce8b852145"
+    },
+    {
+      "path": "ai-engineering/policies/approval-matrix.md",
+      "bytes": 951,
+      "sha256": "538d3aab37d09d3e08e8d36e774c4ef7d843e4a9b3f9cbf923c5d997aec113a1"
+    },
+    {
+      "path": "ai-engineering/policies/instruction-authority.md",
+      "bytes": 2215,
+      "sha256": "fb9aff496560328000b2b7d22324f586f51de46c918fd47b0e30db92f7692c2e"
+    },
+    {
+      "path": "ai-engineering/policies/model-tiers.md",
+      "bytes": 790,
+      "sha256": "ca86932b3915d2fab44d4f3244d9f40c0f91de08399bea27a610f3b8870b4069"
+    },
+    {
+      "path": "ai-engineering/policies/permissions.md",
+      "bytes": 927,
+      "sha256": "3896038fe3429acda6e0641eb7039567210d89bcd2da842d378578adb3db1663"
+    },
+    {
+      "path": "ai-engineering/policies/processing-lanes.md",
+      "bytes": 1520,
+      "sha256": "9c0b9ecfa1cbb722bc8cd59d6b672c4190d962a6cdba5b5b7526ec13e2832f6f"
+    },
+    {
+      "path": "ai-engineering/policies/protected-assets.md",
+      "bytes": 1338,
+      "sha256": "017ac5994903ecfd0ca71a5cccb0df87eb2dce5d86ceef9b51fe07f921b9eb2c"
+    },
+    {
+      "path": "ai-engineering/policies/risk-classification.md",
+      "bytes": 1023,
+      "sha256": "947b393dee824a31fab28731b82dadef18047f930bde1de66f7e1307f365699e"
+    },
+    {
+      "path": "ai-engineering/policies/skill-supply-chain.md",
+      "bytes": 2089,
+      "sha256": "8e94ceb2ba61a633e99c76c767436b7bf962dd23c90df585fe0dfda121c223c2"
+    },
+    {
+      "path": "ai-engineering/templates/ADR.template.md",
+      "bytes": 241,
+      "sha256": "0dc92d0c09809d02109d00b8d333fcc649163cf5ddd71d7386585b79dd50084e"
+    },
+    {
+      "path": "ai-engineering/templates/ARCHITECTURE-ASSESSMENT.template.md",
+      "bytes": 327,
+      "sha256": "17f6b3e920843f4529513fd8d58632577f80cdcceb4c134ba395546cd99b0b8d"
+    },
+    {
+      "path": "ai-engineering/templates/COMPLETION-REPORT.template.md",
+      "bytes": 287,
+      "sha256": "55b47b36869aac78b3c78f9cb4ffeb20b0fa14ed6da0f42e233795770877d180"
+    },
+    {
+      "path": "ai-engineering/templates/ISSUES.template.md",
+      "bytes": 1418,
+      "sha256": "14e477d1729b8f072146c33cbbd9cd31475c4d83ea3932362f585f7fff14fc60"
+    },
+    {
+      "path": "ai-engineering/templates/PLAN.template.md",
+      "bytes": 321,
+      "sha256": "62cd6004e6dfaaa0fba440b71e6df3a4cd2e05e7cda067c8459c0818490815b5"
+    },
+    {
+      "path": "ai-engineering/templates/REDTEAM-REPORT.template.md",
+      "bytes": 510,
+      "sha256": "38380be2dadccb538d15d6b7bebe201e1fe2d4c1291f378e3928fe8fb4e78740"
+    },
+    {
+      "path": "ai-engineering/templates/REFACTORING-ROADMAP.template.md",
+      "bytes": 220,
+      "sha256": "b9d3fd81ceabd1706d5834bf7e5dc6a5c17d6d70ec778207d7640c156bcd78b2"
+    },
+    {
+      "path": "ai-engineering/templates/RISK-OR-THREAT-MODEL.template.md",
+      "bytes": 207,
+      "sha256": "e6dc57e234a2158e4b1bc9d885632bb7810a3e8379edf7fb8435afa5f9f9fe8d"
+    },
+    {
+      "path": "ai-engineering/templates/SPEC.template.md",
+      "bytes": 354,
+      "sha256": "d391d39bc1f525fafda2a5c26aa18b0f5d107bf485a9124c6de5fb71553d3298"
+    },
+    {
+      "path": "ai-engineering/templates/VERIFICATION-REPORT.template.md",
+      "bytes": 303,
+      "sha256": "5067b01baea4e4e4d4793c8f6ae4720ada232d89d592f15c52e2fc60ef67e15a"
+    },
+    {
+      "path": "ai-engineering/templates/ci-regression-gate.example.yml",
+      "bytes": 2429,
+      "sha256": "cff50389d7ef52a651ed6a36819a655d383af232dbe07fbefaa4190bd97469e2"
+    }
+  ]
+}

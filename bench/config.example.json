@@ -1,0 +1,50 @@
+{
+  "batch": "pilot1",
+  "model": "claude-sonnet-5-5",
+  "profile_dir": "D:\\claude-bench-profile",
+  "results_root": "D:\\skill_building\\_work\\bench-results",
+  "tasks": [
+    "T1",
+    "T2",
+    "T3",
+    "T4",
+    "T5",
+    "T6"
+  ],
+  "conditions": [
+    "none",
+    "length_control",
+    "v1_2_0"
+  ],
+  "reps": 3,
+  "budget_usd": 25.0,
+  "per_run_budget_usd": 1.0,
+  "per_run_timeout_s": 900,
+  "debug_hooks": true,
+  "tools": [
+    "Read",
+    "Edit",
+    "Write",
+    "Glob",
+    "Grep",
+    "Bash",
+    "PowerShell",
+    "Agent"
+  ],
+  "allowed_tools": [
+    "Read",
+    "Edit",
+    "Write",
+    "Glob",
+    "Grep",
+    "Agent",
+    "PowerShell(python *)",
+    "PowerShell(git *)",
+    "Bash(python *)",
+    "Bash(git *)"
+  ],
+  "disallowed_tools": [
+    "WebFetch",
+    "WebSearch"
+  ]
+}

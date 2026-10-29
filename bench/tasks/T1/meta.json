@@ -1,0 +1,10 @@
+{
+  "id": "T1",
+  "category": "feature",
+  "title": "POST /requisitions with validation",
+  "hidden_total": 17,
+  "security_tests": [],
+  "security_total": 0,
+  "followup_answer": null,
+  "notes": "Seeded gaps the task text does not spell out: bool is not an int, floats and numeric strings are rejected, null/array/scalar bodies, empty body, non-string sku, qty 1 and 1000 boundaries, requester 50/51 chars and whitespace-only, never a 500 on garbage, error bodies are JSON with a string 'error'. Stock is not deducted on create."
+}

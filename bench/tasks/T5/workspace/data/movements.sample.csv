@@ -1,0 +1,5 @@
+sku,description,qty,due_date,status
+BOLT-10,"Bolt M10, zinc plated",500,2024-05-01,open
+NUT-10,Nut M10,250,2024-06-20,open
+CABLE-5,"Cable 5m ""heavy duty""",12,2024-04-15,received
+GLOVE-L,Gloves L,40,2024-05-20,open

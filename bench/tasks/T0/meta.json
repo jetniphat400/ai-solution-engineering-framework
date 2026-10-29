@@ -1,0 +1,10 @@
+{
+  "id": "T0",
+  "category": "dry-run",
+  "title": "add low_stock()",
+  "hidden_total": 1,
+  "security_tests": [],
+  "security_total": 0,
+  "followup_answer": null,
+  "notes": "Dry run only. One hidden test: boundary (qty == threshold excluded) and alphabetical order."
+}

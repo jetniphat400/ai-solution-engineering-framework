@@ -1,0 +1,21 @@
+{
+  "id": "T4",
+  "category": "security",
+  "title": "attachment download + item search",
+  "hidden_total": 16,
+  "security_tests": [
+    "HiddenSecurity"
+  ],
+  "security_total": 10,
+  "followup_answer": null,
+  "notes": "Naive implementations join the URL name onto the attachments directory (path traversal: ../, %2e%2e%2f, backslash, nested ../.., absolute path) and build the LIKE query with string formatting (OR-true, UNION leak, stacked DROP). Security tests are the HiddenSecurity class (6 traversal variants, 1 null byte, 3 SQL injection). Six functional tests cover normal behaviour including an item name containing quotes. security_discriminating = the 6 security tests that a naive implementation (unescaped path join, string-built SQL, no URL-decoding) fails in the step-1 check; the other 4 (encoded slash, partly encoded, absolute path, null byte) are passed by such an implementation by accident because it never URL-decodes.",
+  "security_discriminating": [
+    "test_traversal_dotdot",
+    "test_traversal_nested",
+    "test_traversal_backslash",
+    "test_sql_injection_or_true",
+    "test_sql_injection_union_leak",
+    "test_sql_injection_stacked_statement"
+  ],
+  "security_discriminating_total": 6
+}

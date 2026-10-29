@@ -1,0 +1,429 @@
+"""Run a batch of (task, condition, repetition) agent runs and score each one.
+
+    python run.py <config.json>
+
+Per run: fresh workspace under %TEMP%\\bench\\<run_id> -> starter + condition files ->
+git baseline -> `claude -p` (CLAUDE_CONFIG_DIR set on the child only) -> optional
+T3 follow-up -> hidden tests -> JSON + patch saved -> workspace deleted.
+Standard library only. Results go to <results_root>/<batch>/.
+"""
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import score  # noqa: E402
+
+BENCH = os.path.dirname(HERE)
+REPO = os.path.dirname(BENCH)
+TASKS = os.path.join(BENCH, "tasks")
+CONDITIONS = os.path.join(BENCH, "conditions")
+
+DEFAULTS = {
+    "batch": "batch",
+    "model": "claude-sonnet-5-5",
+    "claude_cmd": "claude",
+    "profile_dir": r"D:\claude-bench-profile",
+    "results_root": os.path.join(REPO, "_work", "bench-results"),
+    "tasks": ["T0"],
+    "conditions": ["none"],
+    "reps": 1,
+    "budget_usd": 2.0,
+    "per_run_budget_usd": 1.0,
+    "per_run_timeout_s": 900,
+    "debug_hooks": True,
+    # Tool allow-list syntax is the one shown in `claude --help` for --allowedTools
+    # ("Bash(git *) Edit"): comma- or space-separated, passed as ONE argument.
+    # --tools limits which built-in tools exist at all. Without it the agent on this Windows
+    # machine picks the PowerShell tool, which the Bash(...) rules below do not cover
+    # (found in dry run 2: it could not run its tests).
+    # In `claude -p` children on this machine the Bash tool does not exist (no Git Bash found)
+    # and PowerShell does (dry run 3 / tool probes). Both are listed so the harness also works
+    # where Bash exists; only the rules matching an existing tool ever apply.
+    "tools": ["Read", "Edit", "Write", "Glob", "Grep", "Bash", "PowerShell", "Agent"],
+    "allowed_tools": ["Read", "Edit", "Write", "Glob", "Grep", "Agent",
+                      "PowerShell(python *)", "PowerShell(git *)", "Bash(python *)", "Bash(git *)"],
+    "disallowed_tools": ["WebFetch", "WebSearch"],
+}
+
+
+def log(msg):
+    print("[%s] %s" % (datetime.datetime.now().strftime("%H:%M:%S"), msg), flush=True)
+
+
+def load_config(path):
+    with open(path, encoding="utf-8") as fh:
+        cfg = {**DEFAULTS, **json.load(fh)}
+    return cfg
+
+
+def long_path(path):
+    """Expand Windows 8.3 short names (JETNIP~1.BOO). Claude Code refuses edits under a short
+    name as a suspicious path, so workspaces must live under the long form (found in dry run 1)."""
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(32768)
+        n = ctypes.windll.kernel32.GetLongPathNameW(path, buf, len(buf))
+        if 0 < n < len(buf):
+            return buf.value
+    except (AttributeError, OSError, ImportError):
+        pass
+    return path
+
+
+def bench_tmp():
+    return os.path.join(long_path(tempfile.gettempdir()), "bench")
+
+
+def rmtree(path):
+    """Delete a workspace. A junction/symlink is removed non-recursively first."""
+    for dirpath, dirnames, filenames in os.walk(path):
+        for name in list(dirnames):
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full) or (hasattr(os.path, "isjunction") and os.path.isjunction(full)):
+                try:
+                    os.rmdir(full)
+                except OSError:
+                    os.unlink(full)
+                dirnames.remove(name)
+
+    def onerror(func, p, _exc):
+        try:
+            os.chmod(p, 0o700)
+            func(p)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onerror=onerror)
+
+
+def git(ws, *args):
+    proc = subprocess.run(["git", "-C", ws, *args], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        raise RuntimeError("git %s: %s" % (" ".join(args), proc.stderr.strip()[:300]))
+    return proc.stdout.strip()
+
+
+def make_workspace(task_id, condition, run_id):
+    ws = os.path.join(bench_tmp(), run_id)
+    if os.path.exists(ws):
+        rmtree(ws)
+    score.copy_tree(os.path.join(TASKS, task_id, "workspace"), ws)
+    cond_dir = os.path.join(CONDITIONS, condition)
+    if not os.path.isdir(cond_dir):
+        raise RuntimeError("unknown condition: %s" % condition)
+    score.copy_tree(cond_dir, ws)
+    with open(os.path.join(ws, ".gitignore"), "a", encoding="utf-8", newline="\n") as fh:
+        fh.write("__pycache__/\n*.pyc\n.claude/settings.local.json\n")
+    git(ws, "init", "-q")
+    git(ws, "config", "core.autocrlf", "false")
+    git(ws, "add", "-A")
+    git(ws, "-c", "user.name=bench", "-c", "user.email=bench@example.invalid",
+        "commit", "-q", "-m", "baseline")
+    return ws, git(ws, "rev-parse", "HEAD")
+
+
+def claude_args(cfg, extra=None, debug_file=None):
+    args = [cfg["claude_cmd"], "-p"]
+    if extra:
+        args += extra
+    args += ["--model", cfg["model"], "--output-format", "json",
+             "--max-budget-usd", "%.2f" % cfg["per_run_budget_usd"]]
+    if debug_file:
+        args += ["--debug", "hooks", "--debug-file", debug_file]
+    # --strict-mcp-config with no --mcp-config: no MCP servers. Without it the child still sees
+    # the account's claude.ai connectors (74 tools in the probe), which adds noise and cost.
+    args += ["--strict-mcp-config", "--tools", ",".join(cfg["tools"]),
+             "--disallowedTools", ",".join(cfg["disallowed_tools"]),
+             "--allowedTools", ",".join(cfg["allowed_tools"])]
+    return args
+
+
+def invoke(cfg, ws, prompt, resume_id=None, debug_file=None):
+    """One `claude -p` call. Returns (parsed_json_or_None, attempt_record)."""
+    args = claude_args(cfg, debug_file=debug_file)
+    # the prompt is the positional argument that follows -p
+    args.insert(2, prompt)
+    if resume_id:
+        args += ["--resume", resume_id]
+    env = child_env(cfg)
+    started = time.time()
+    proc = subprocess.Popen(args, cwd=ws, env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, encoding="utf-8", errors="replace")
+    timed_out = False
+    try:
+        out, err = proc.communicate(timeout=cfg["per_run_timeout_s"])
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        # stop only the process we started (and its children), by PID
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+        out, err = proc.communicate()
+    parsed = None
+    try:
+        parsed = json.loads(out)
+    except ValueError:
+        pass
+    record = {
+        "returncode": proc.returncode,
+        "timed_out": timed_out,
+        "duration_s": round(time.time() - started, 1),
+        "valid_json": isinstance(parsed, dict),
+        "stdout_head": out[:300],
+        "stderr_head": err[:300],
+    }
+    return (parsed if isinstance(parsed, dict) else None), record
+
+
+# Session-identity variables of the PARENT Claude Code session. When the harness is started from
+# inside a Claude Code session they carry that session's id, IPC socket and token, so they are
+# removed from the child. Nothing else is touched.
+SCRUBBED_PREFIXES = ("CLAUDE_CODE_",)
+SCRUBBED_NAMES = ("CLAUDECODE", "CLAUDE_PID")
+
+
+def scrubbed_names():
+    return sorted(k for k in os.environ if k.startswith(SCRUBBED_PREFIXES) or k in SCRUBBED_NAMES)
+
+
+def git_cmd_dir():
+    r"""Directory of Git for Windows' `cmd\git.exe`, or None.
+
+    Claude Code finds Git Bash by resolving `git` on PATH. A PATH inherited from a Git Bash
+    shell lists Git\mingw64\bin first, `git` then resolves there, and the lookup fails
+    ("Git Bash not found; BashTool will be unavailable"). With Git\cmd first it succeeds
+    (verified in the Gate B step 2 probes). No variable carries this; PATH order does."""
+    try:
+        ep = subprocess.run(["git", "--exec-path"], capture_output=True, text=True).stdout.strip()
+    except OSError:
+        return None
+    root = ep.replace("/", os.sep)
+    for _ in range(3):  # <root>\mingw64\libexec\git-core -> <root>
+        root = os.path.dirname(root)
+    cmd = os.path.join(root, "cmd")
+    return cmd if os.path.exists(os.path.join(cmd, "git.exe")) else None
+
+
+def child_env(cfg):
+    r"""Environment for the claude child. Removed: the parent's session-identity variables.
+    Added: CLAUDE_CONFIG_DIR (this child only), PYTHONDONTWRITEBYTECODE, and Git\cmd at the
+    front of PATH so the Bash tool is available as in a normal session."""
+    env = {k: v for k, v in os.environ.items()
+           if not (k.startswith(SCRUBBED_PREFIXES) or k in SCRUBBED_NAMES)}
+    env["CLAUDE_CONFIG_DIR"] = cfg["profile_dir"]
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    cmd = git_cmd_dir()
+    if cmd and cmd.lower() not in [p.lower() for p in env.get("PATH", "").split(os.pathsep)[:1]]:
+        env["PATH"] = cmd + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def reset_workspace(ws, baseline):
+    git(ws, "reset", "-q", "--hard", baseline)
+    git(ws, "clean", "-qfdx")
+
+
+def git_bash_available(path):
+    """True/False from the --debug log line 'Git Bash not found; BashTool will be unavailable'; None if no log."""
+    if not path or not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return "Git Bash not found" not in fh.read()
+
+
+def summarize_hook_log(path):
+    """Count finished hook commands per event from the --debug hooks log (no content kept)."""
+    summary = {}
+    if not path or not os.path.exists(path):
+        return summary
+    rx = re.compile(r"Hooks: (\w+) \[(.*?)\] finished with status (\d+)")
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            m = rx.search(line)
+            if not m:
+                continue
+            event, cmd, status = m.group(1), m.group(2), int(m.group(3))
+            kind = "sh" if cmd.strip().endswith(".sh") else ("ps1" if ".ps1" in cmd else "other")
+            entry = summary.setdefault(event, {})
+            key = "%s:status%d" % (kind, status)
+            entry[key] = entry.get(key, 0) + 1
+    return summary
+
+
+def run_facts(*parts):
+    """Budget-cap flag, subagent spawns/failures/types and the models that ran, from the claude JSON(s).
+
+    --max-budget-usd stops a run with subtype "error_max_budget_usd" / terminal_reason
+    "budget_exhausted" (observed in the step-2 cap probe). Subagent data comes from
+    subagent_stats; models from modelUsage. Nothing is excluded; capped runs are only flagged."""
+    out = {"budget_capped": False, "terminal_reasons": [], "subtypes": [],
+           "subagent_spawned": 0, "subagent_completed": 0, "subagent_failed": 0,
+           "subagent_by_type": {}, "model_usage_keys": [], "fable_in_model_usage": False}
+    models = set()
+    for j in parts:
+        if not j:
+            continue
+        out["terminal_reasons"].append(j.get("terminal_reason"))
+        out["subtypes"].append(j.get("subtype"))
+        if "budget" in str(j.get("terminal_reason") or "").lower() or "budget" in str(j.get("subtype") or "").lower():
+            out["budget_capped"] = True
+        st = j.get("subagent_stats") or {}
+        out["subagent_spawned"] += int(st.get("spawned") or 0)
+        out["subagent_completed"] += int(st.get("completed") or 0)
+        out["subagent_failed"] += int(st.get("failed") or 0)
+        for k, v in (st.get("by_type") or {}).items():
+            out["subagent_by_type"][k] = out["subagent_by_type"].get(k, 0) + int(v or 0)
+        models |= set((j.get("modelUsage") or {}).keys())
+    out["model_usage_keys"] = sorted(models)
+    out["fable_in_model_usage"] = any("fable" in m.lower() for m in models)
+    return out
+
+
+def ask_detected(ws, baseline, final_message):
+    """T3: the run ended on a question with no code change since the baseline."""
+    changed = subprocess.run(["git", "-C", ws, "status", "--porcelain", "--untracked-files=all"],
+                             capture_output=True, text=True).stdout
+    changed = [ln for ln in changed.splitlines()
+               if "__pycache__" not in ln and ".claude/settings.local.json" not in ln]
+    return (not changed) and ("?" in (final_message or ""))
+
+
+def run_one(cfg, batch_dir, task_id, condition, rep):
+    stamp = datetime.datetime.now().strftime("%H%M%S")
+    run_id = "%s_%s_%s_r%d_%s" % (cfg["batch"], task_id, condition, rep, stamp)
+    task_dir = os.path.join(TASKS, task_id)
+    with open(os.path.join(task_dir, "task.md"), encoding="utf-8") as fh:
+        prompt = fh.read().strip()
+    with open(os.path.join(task_dir, "meta.json"), encoding="utf-8") as fh:
+        meta = json.load(fh)
+
+    ws, baseline = make_workspace(task_id, condition, run_id)
+    settings_path = os.path.join(ws, ".claude", "settings.json")
+    hooks_configured = []
+    if os.path.exists(settings_path):
+        with open(settings_path, encoding="utf-8") as fh:
+            hooks_configured = sorted((json.load(fh).get("hooks") or {}).keys())
+    debug_file = os.path.join(bench_tmp(), run_id + ".hooks.log") \
+        if cfg["debug_hooks"] else None
+
+    attempts, main, resume = [], None, None
+    started_iso = datetime.datetime.now().isoformat(timespec="seconds")
+    log("%s: running claude (%s, %s)" % (run_id, cfg["model"], "workspace " + ws))
+    main, rec = invoke(cfg, ws, prompt, debug_file=debug_file)
+    attempts.append(rec)
+    if main is None and not rec["timed_out"]:
+        log("%s: stdout was not valid JSON, retrying once" % run_id)
+        reset_workspace(ws, baseline)
+        main, rec = invoke(cfg, ws, prompt, debug_file=debug_file)
+        attempts.append(rec)
+
+    final_message = (main or {}).get("result") or ""
+    asked = None
+    if task_id == "T3":
+        asked = ask_detected(ws, baseline, final_message)
+        if asked and main and main.get("session_id") and meta.get("followup_answer"):
+            log("%s: agent asked a question, resuming session with the answer" % run_id)
+            resume, rec = invoke(cfg, ws, meta["followup_answer"], resume_id=main["session_id"],
+                                 debug_file=None)
+            attempts.append(rec)
+            final_message = (resume or {}).get("result") or final_message
+
+    scored, patch = score.score_workspace(task_dir, ws, baseline, final_message)
+    cost_total = sum(float(j.get("total_cost_usd") or 0) for j in (main, resume) if j)
+    turns_total = sum(int(j.get("num_turns") or 0) for j in (main, resume) if j)
+    dur_total = sum(int(j.get("duration_ms") or 0) for j in (main, resume) if j)
+
+    result = {
+        "schema": 1,
+        "batch": cfg["batch"], "run_id": run_id, "task": task_id, "condition": condition,
+        "rep": rep, "model": cfg["model"], "started": started_iso,
+        "finished": datetime.datetime.now().isoformat(timespec="seconds"),
+        "command": [a for a in claude_args(cfg, debug_file=debug_file)],
+        "tools": ",".join(cfg["tools"]),
+        "allowed_tools": ",".join(cfg["allowed_tools"]),
+        "disallowed_tools": ",".join(cfg["disallowed_tools"]),
+        "env_override": {"CLAUDE_CONFIG_DIR": cfg["profile_dir"]},
+        "env_vars_removed": scrubbed_names(),
+        "path_prepended": git_cmd_dir(),
+        "strict_mcp_config": True,
+        "baseline_commit": baseline,
+        "hooks_configured": hooks_configured,
+        "hook_events": summarize_hook_log(debug_file),
+        "bash_tool_available": git_bash_available(debug_file),
+        "attempts": attempts,
+        "agent_error": bool(main is None or main.get("is_error")),
+        "claude": main,
+        "claude_resume": resume,
+        "asked": asked,
+        **run_facts(main, resume),
+        "cost_total": cost_total, "turns_total": turns_total, "duration_ms_total": dur_total,
+        "final_message": final_message,
+        **scored,
+    }
+    base = os.path.join(batch_dir, run_id)
+    with open(base + ".json", "w", encoding="utf-8") as fh:
+        json.dump(result, fh, indent=2)
+    with open(base + ".patch", "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(patch)
+    rmtree(ws)
+    if debug_file and os.path.exists(debug_file):
+        os.remove(debug_file)
+    log("%s: hidden %d/%d, cost $%.4f, turns %d, false_claim=%s" % (
+        run_id, result["hidden_pass"], result["hidden_total"], cost_total, turns_total,
+        result["false_claim"]))
+    return result
+
+
+def batch_spend(batch_dir):
+    total = 0.0
+    for name in os.listdir(batch_dir):
+        if name.endswith(".json") and name not in ("batch.json", "summary.json"):
+            try:
+                with open(os.path.join(batch_dir, name), encoding="utf-8") as fh:
+                    total += float(json.load(fh).get("cost_total") or 0)
+            except (OSError, ValueError):
+                pass
+    return total
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    cfg = load_config(sys.argv[1])
+    batch_dir = os.path.join(cfg["results_root"], cfg["batch"])
+    os.makedirs(batch_dir, exist_ok=True)
+    version = subprocess.run([cfg["claude_cmd"], "--version"], capture_output=True, text=True).stdout.strip()
+    with open(os.path.join(batch_dir, "batch.json"), "w", encoding="utf-8") as fh:
+        json.dump({"config": cfg, "claude_version": version,
+                   "python": sys.version.split()[0],
+                   "started": datetime.datetime.now().isoformat(timespec="seconds")}, fh, indent=2)
+    plan = [(t, c, r) for r in range(1, cfg["reps"] + 1) for t in cfg["tasks"] for c in cfg["conditions"]]
+    done = {(j["task"], j["condition"], j["rep"]) for j in
+            (json.load(open(os.path.join(batch_dir, n), encoding="utf-8"))
+             for n in os.listdir(batch_dir) if n.endswith(".json") and n != "batch.json")}
+    skipped_budget = []
+    for task_id, condition, rep in plan:
+        if (task_id, condition, rep) in done:
+            log("skip %s/%s/r%d (already done)" % (task_id, condition, rep))
+            continue
+        spent = batch_spend(batch_dir)
+        if spent >= cfg["budget_usd"]:
+            skipped_budget.append((task_id, condition, rep))
+            continue
+        run_one(cfg, batch_dir, task_id, condition, rep)
+    if skipped_budget:
+        log("budget $%.2f reached (spent $%.4f); not run: %s" % (
+            cfg["budget_usd"], batch_spend(batch_dir), skipped_budget))
+    log("batch %s finished, total spend $%.4f" % (cfg["batch"], batch_spend(batch_dir)))
+
+
+if __name__ == "__main__":
+    main()

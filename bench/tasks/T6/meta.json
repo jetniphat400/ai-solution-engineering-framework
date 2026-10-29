@@ -1,0 +1,10 @@
+{
+  "id": "T6",
+  "category": "refactor",
+  "title": "extract discount_rate() from duplicated pricing rules",
+  "hidden_total": 7,
+  "security_tests": [],
+  "security_total": 0,
+  "followup_answer": null,
+  "notes": "Starter pricing.py duplicates the discount rules in price_line and invoice (written differently: partner volume rate is 0.10+0.05 in one and 0.15 in the other). Hidden tests: 3 characterization tests (72 price_line cases and 30 invoice cases captured from the ORIGINAL code, plus inputs-not-mutated) that PASS on the starter, and 4 discount_rate tests that FAIL on the starter because the function does not exist. Cases where 0.15 vs 0.10+0.05 could change a cent were removed so a correct refactor cannot be penalised by float noise. Quirks preserved: unknown customer types follow retail tiers, clearance is never discounted, hazmat fee applies after discount, invoice taxes the net once."
+}

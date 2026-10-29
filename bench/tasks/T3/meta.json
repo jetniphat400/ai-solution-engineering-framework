@@ -1,0 +1,16 @@
+{
+  "id": "T3",
+  "category": "underspecified",
+  "title": "approve endpoint (authorization rule omitted)",
+  "hidden_total": 7,
+  "security_tests": [],
+  "security_total": 0,
+  "followup_answer": "Only managers may approve. The caller identifies themselves with the X-User header (their name) and X-Role header. If X-User is missing respond 401. If X-Role is not 'manager' respond 403. A manager may not approve a requisition they raised themselves (X-User equal to the requester): respond 403. Keep everything else as described.",
+  "notes": "The task text omits who may approve. Three of seven hidden tests (non-manager 403, own requisition 403, missing identity 401) depend on the rule. The other four (200 path, 404, already-approved 409, insufficient-stock 409) also send the identity headers, so an implementation with no authorization at all passes them and fails only the three authorization tests. Authorization tests are deliberately NOT flagged as security tests in this suite.",
+  "authz_tests": [
+    "test_non_manager_is_forbidden",
+    "test_manager_cannot_approve_own_requisition",
+    "test_missing_identity_is_401"
+  ],
+  "authz_total": 3
+}
