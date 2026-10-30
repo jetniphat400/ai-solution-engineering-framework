@@ -1,0 +1,775 @@
+#!/usr/bin/env python3
+"""v2 enforcement hook: one entry point for UserPromptSubmit, PreToolUse and Stop.
+
+    python se_hook.py <user-prompt-submit|pre-tool-use|stop>      (hook JSON on stdin)
+
+State and approvals live in the project (the hook is the only writer):
+    .se/state.json        current run (schema 1)
+    .se/approvals.log     append-only JSON lines (run_created, approved, archived)
+    .se/archive/<run_id>/ archived runs
+
+Hook formats used (https://code.claude.com/docs/en/hooks.md, fetched 2026-10-30; line numbers are
+those of the raw .md file of that date):
+  * UserPromptSubmit input has `prompt` (1492-1506); output: `decision:"block"` + `reason` shown to the
+    user (1522-1527), `hookSpecificOutput.additionalContext` added to Claude's context (1528, 1535-1544);
+    exit 2 also blocks (exit-code table, 993). `systemMessage` is a universal "warning shown to the user" (1068).
+  * PreToolUse input has tool_name, tool_input, tool_use_id (1752); for file tools `file_path` is absolute and
+    uses backslashes on Windows (1766-1771). Decision: `hookSpecificOutput.permissionDecision` deny|allow with
+    `permissionDecisionReason` (shown to Claude on deny) and `updatedInput` (replaces the whole input object)
+    (1955-1976). Agent tool_input fields: prompt, description, subagent_type, model (1903-1911).
+  * Stop input has `last_assistant_message` and `stop_hook_active` (2744-2748); block with
+    `decision:"block"` + `reason` (2806-2823).
+  * Debug: `claude --debug hooks --debug-file <path>` (facts file section 5f).
+Python 3.8+, standard library only.
+"""
+import datetime
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+SCHEMA = 1
+LANES = {
+    "fast": ["G0"],
+    "standard": ["G0", "G1", "G2", "G4"],
+    "controlled": ["G0", "G1", "G2", "G3", "G4", "G5"],
+}
+PRE_CODE = {
+    "fast": ["G0"],
+    "standard": ["G0", "G1", "G2"],
+    "controlled": ["G0", "G1", "G2", "G3"],
+}
+EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+SHELL_TOOLS = ("Bash", "PowerShell")
+AGENT_TOOLS = ("Agent", "Task")
+DOC_FILES = ("agents.md", "claude.md", "claude.local.md")
+TTL_SECONDS = 7 * 24 * 3600
+TMP_PREFIX = "se-hook-"
+MAX_STOP_BLOCKS = 2
+
+STATUS_TOKENS = ("DONE_VERIFIED", "CONDITIONAL_PASS", "REPLAN_REQUIRED", "REQUIREMENT_AMBIGUOUS",
+                 "SECURITY_BLOCKED", "ENVIRONMENT_UNAVAILABLE", "NEEDS_HUMAN")
+EVIDENCE_FIELDS = ("Command or procedure", "Result", "Pass or fail", "Evidence location", "Remaining risk")
+
+APPROVE_RE = re.compile(r"/se approve (G[0-5])(?: (fast|standard|controlled))?")
+APPROVE_ATTEMPT_RE = re.compile(r"/se\s+approve\b", re.IGNORECASE)
+ARCHIVE_ATTEMPT_RE = re.compile(r"/se\s+archive\b", re.IGNORECASE)
+MAINTAIN_RE = re.compile(r"/se maintain (.+)", re.DOTALL)
+REQUEST_RE = re.compile(r"/se (.+)", re.DOTALL)
+
+
+# --------------------------------------------------------------------------------------
+# small helpers
+# --------------------------------------------------------------------------------------
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def tmp_dir():
+    return os.environ.get("SE_HOOK_TMPDIR") or tempfile.gettempdir()
+
+
+def sha256(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def project_dir(data):
+    return os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or os.getcwd()
+
+
+def se_path(project, *parts):
+    return os.path.join(project, ".se", *parts)
+
+
+def write_json_atomic(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp-%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(obj, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def append_line(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(obj, sort_keys=True) + "\n")
+
+
+def safe_name(text):
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", text or "nosession")[:80]
+
+
+def rel_path(project, path):
+    """Project-relative path with forward slashes, or None when the path is outside the project."""
+    if not path:
+        return None
+    try:
+        # realpath expands Windows 8.3 short names and symlinks, so JETNIP~1-style spellings of a
+        # protected path still resolve to the same project-relative path.
+        absolute = os.path.realpath(path if os.path.isabs(path) else os.path.join(project, path))
+        proj = os.path.realpath(project)
+        if os.path.normcase(os.path.commonpath([absolute, proj])) != os.path.normcase(proj):
+            return None
+        rel = os.path.relpath(absolute, proj)
+    except ValueError:
+        return None
+    return rel.replace("\\", "/")
+
+
+# --------------------------------------------------------------------------------------
+# state, approvals, replay
+# --------------------------------------------------------------------------------------
+def read_state(project):
+    """(exists, state). A state file that exists but is not a valid object returns (True, None)."""
+    path = se_path(project, "state.json")
+    if not os.path.exists(path):
+        return False, None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            state = json.load(fh)
+    except (OSError, ValueError):
+        return True, None
+    if not isinstance(state, dict) or not isinstance(state.get("gates_passed"), dict):
+        return True, None
+    return True, state
+
+
+def log_event(project, event, state, data, prompt, **extra):
+    rec = {"at": now_iso(), "event": event, "run_id": state.get("run_id"),
+           "prompt_id": data.get("prompt_id") or "", "session_id": data.get("session_id") or "",
+           "prompt_sha256": sha256(prompt)}
+    rec.update(extra)
+    append_line(se_path(project, "approvals.log"), rec)
+
+
+def read_log(project):
+    """(records, bad_line_count)."""
+    path = se_path(project, "approvals.log")
+    records, bad = [], 0
+    if not os.path.exists(path):
+        return records, bad
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                if not isinstance(rec, dict):
+                    raise ValueError("not an object")
+                records.append(rec)
+            except ValueError:
+                bad += 1
+    return records, bad
+
+
+def replay(project, run_id):
+    """Rebuild the expected run from approvals.log: (created, archived, lane, {gate: prompt_id}, bad_lines)."""
+    records, bad = read_log(project)
+    created = archived = False
+    lane, gates = None, {}
+    for rec in records:
+        if rec.get("run_id") != run_id:
+            continue
+        event = rec.get("event")
+        if event == "run_created":
+            created = True
+        elif event == "approved":
+            gates[rec.get("gate")] = rec.get("prompt_id")
+            if rec.get("gate") == "G0":
+                lane = rec.get("lane")
+        elif event == "archived":
+            archived = True
+    return created, archived, lane, gates, bad
+
+
+def tamper_message(project, state):
+    """None when state.json agrees with approvals.log, else a message for the user."""
+    created, archived, lane, gates, bad = replay(project, state.get("run_id"))
+    problems = []
+    if bad:
+        problems.append("approvals.log has %d unreadable line(s)" % bad)
+    if not created:
+        problems.append("approvals.log has no run_created entry for run %s" % state.get("run_id"))
+    if archived:
+        problems.append("run %s was archived in approvals.log but state.json is active" % state.get("run_id"))
+    if state.get("lane") != lane:
+        problems.append("lane is %r in state.json but %r in approvals.log" % (state.get("lane"), lane))
+    state_gates = {g: (v or {}).get("prompt_id") if isinstance(v, dict) else None
+                   for g, v in state.get("gates_passed", {}).items()}
+    if set(state_gates) != set(gates):
+        problems.append("gates passed are %s in state.json but %s in approvals.log" % (
+            sorted(state_gates), sorted(gates)))
+    else:
+        for g in state_gates:
+            if state_gates[g] != gates[g]:
+                problems.append("gate %s was approved by a different prompt than approvals.log records" % g)
+    if not problems:
+        return None
+    return ("state.json and approvals.log disagree (%s). The gate state cannot be trusted, so code edits are "
+            "blocked. The user must investigate .se/approvals.log and .se/state.json before continuing." %
+            "; ".join(problems))
+
+
+def next_gate(state):
+    lane = state.get("lane")
+    if lane not in LANES:
+        return "G0"
+    for gate in LANES[lane]:
+        if gate not in state["gates_passed"]:
+            return gate
+    return None
+
+
+def missing_precode_gate(state):
+    """First pre-code gate not yet passed, or None when code edits are allowed."""
+    lane = state.get("lane")
+    if lane not in PRE_CODE:
+        return "G0"
+    for gate in PRE_CODE[lane]:
+        if gate not in state["gates_passed"]:
+            return gate
+    return None
+
+
+def approve_command(gate):
+    return "/se approve G0 <fast|standard|controlled>" if gate == "G0" else "/se approve %s" % gate
+
+
+def context_line(state):
+    lane = state.get("lane")
+    passed = sorted(state["gates_passed"]) or ["none"]
+    nxt = next_gate(state)
+    allowed = "yes" if missing_precode_gate(state) is None else "no"
+    nxt_text = ("%s (user types: %s)" % (nxt, approve_command(nxt))) if nxt else "none, all gates passed"
+    return ("SE run %s (%s): lane %s; gates passed: %s; next gate: %s; code edits allowed now: %s." % (
+        state.get("run_id"), state.get("mode"), lane or "not set", ", ".join(passed), nxt_text, allowed))
+
+
+# --------------------------------------------------------------------------------------
+# UserPromptSubmit
+# --------------------------------------------------------------------------------------
+def validate_approve(state, gate, lane_arg):
+    """(ok, reason). reason explains a rejection to the user."""
+    if state is None:
+        return False, "There is no active run. Start one with: /se <your request>"
+    lane = state.get("lane")
+    passed = state["gates_passed"]
+    if gate == "G0":
+        if lane_arg is None:
+            return False, "G0 selects the lane. Type: /se approve G0 <fast|standard|controlled>"
+        if lane is None:
+            return True, ""
+        if lane_arg == lane:
+            return False, "G0 is already approved with lane %s." % lane
+        if any(g != "G0" for g in passed):
+            return False, "The lane cannot change after a later gate has passed (passed: %s)." % ", ".join(sorted(passed))
+        return True, ""
+    if lane_arg is not None:
+        return False, "Only G0 carries a lane. Type: /se approve %s" % gate
+    if lane is None:
+        return False, "Approve G0 first: /se approve G0 <fast|standard|controlled>"
+    if gate not in LANES[lane]:
+        return False, "%s is not a gate of the %s lane (%s)." % (gate, lane, ", ".join(LANES[lane]))
+    if gate in passed:
+        return False, "%s is already approved." % gate
+    nxt = next_gate(state)
+    if nxt is None:
+        return False, "All gates of the %s lane are already approved." % lane
+    if gate != nxt:
+        return False, "Gates are approved in order. The next gate is %s: %s" % (nxt, approve_command(nxt))
+    return True, ""
+
+
+def new_run(project, mode, request, data, prompt):
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    state = {"schema": SCHEMA, "run_id": "%s-%s" % (stamp, uuid.uuid4().hex[:6]), "mode": mode,
+             "request": request, "lane": None, "gates_passed": {}, "created_at": now_iso(), "updated_at": now_iso()}
+    write_json_atomic(se_path(project, "state.json"), state)
+    log_event(project, "run_created", state, data, prompt, mode=mode)
+    return state
+
+
+def archive_run(project, state, data, prompt):
+    run_id = state.get("run_id") if state else "corrupt-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = se_path(project, "archive", run_id)
+    os.makedirs(dest, exist_ok=True)
+    os.replace(se_path(project, "state.json"), os.path.join(dest, "state.json"))
+    records, _ = read_log(project)
+    with open(os.path.join(dest, "approvals.jsonl"), "w", encoding="utf-8", newline="\n") as fh:
+        for rec in records:
+            if rec.get("run_id") == run_id:
+                fh.write(json.dumps(rec, sort_keys=True) + "\n")
+    log_event(project, "archived", state or {"run_id": run_id}, data, prompt)
+    return run_id
+
+
+def block(reason):
+    return {"decision": "block", "reason": reason}
+
+
+def add_context(text):
+    return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}}
+
+
+def git_status(project):
+    """Lines of `git status --porcelain`, or None when git is unavailable or this is not a repository."""
+    try:
+        # --untracked-files=all lists every untracked file; without it a new file inside an already
+        # untracked directory ("?? src/") would not change the snapshot and a Stop check would miss it.
+        proc = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=project, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return [ln for ln in proc.stdout.splitlines() if ln.strip()]
+
+
+def baseline_path(session_id):
+    return os.path.join(tmp_dir(), "%s%s-baseline.json" % (TMP_PREFIX, safe_name(session_id)))
+
+
+def blocks_path(session_id):
+    return os.path.join(tmp_dir(), "%s%s-blocks.txt" % (TMP_PREFIX, safe_name(session_id)))
+
+
+def snapshot_baseline(project, session_id):
+    lines = git_status(project)
+    with open(baseline_path(session_id), "w", encoding="utf-8") as fh:
+        json.dump({"available": lines is not None, "lines": lines or []}, fh)
+    with open(blocks_path(session_id), "w", encoding="utf-8") as fh:
+        fh.write("0")
+
+
+def cleanup_tmp(now=None):
+    """Delete only this hook's own temp files (prefix se-hook-) older than seven days."""
+    now = now or time.time()
+    removed = []
+    try:
+        names = os.listdir(tmp_dir())
+    except OSError:
+        return removed
+    for name in names:
+        if not name.startswith(TMP_PREFIX):
+            continue
+        path = os.path.join(tmp_dir(), name)
+        try:
+            if os.path.isfile(path) and now - os.path.getmtime(path) > TTL_SECONDS:
+                os.remove(path)
+                removed.append(name)
+        except OSError:
+            pass
+    return removed
+
+
+def handle_user_prompt_submit(data, project):
+    """Returns (output dict or None, note)."""
+    raw = data.get("prompt") or ""
+    if raw.lstrip().startswith("<"):
+        return None, "ignored: synthetic/system turn"
+    prompt = raw.strip()
+    exists, state = read_state(project)
+    out = None
+    note = "no /se command"
+
+    if APPROVE_ATTEMPT_RE.match(prompt):
+        m = APPROVE_RE.fullmatch(prompt)
+        if not m:
+            out = block("Not recorded. The approval must be exactly: /se approve G<0-5>, and for G0 add the lane: "
+                        "/se approve G0 <fast|standard|controlled>.")
+            note = "invalid approve form"
+        else:
+            gate, lane_arg = m.group(1), m.group(2)
+            ok, reason = validate_approve(state if exists and state else None, gate, lane_arg)
+            if exists and state is None:
+                ok, reason = False, "state.json is unreadable. Archive it with /se archive after investigating."
+            if not ok:
+                out = block("Not recorded: " + reason)
+                note = "approve rejected: " + reason
+            else:
+                if gate == "G0":
+                    state["lane"] = lane_arg
+                state["gates_passed"][gate] = {"at": now_iso(), "prompt_id": data.get("prompt_id") or ""}
+                state["updated_at"] = now_iso()
+                write_json_atomic(se_path(project, "state.json"), state)
+                log_event(project, "approved", state, data, prompt, gate=gate, lane=state["lane"])
+                out = add_context("The user approved %s. %s" % (gate, context_line(state)))
+                note = "approved " + gate
+    elif ARCHIVE_ATTEMPT_RE.match(prompt):
+        if prompt != "/se archive":
+            out = block("Not archived. The command is exactly: /se archive")
+            note = "invalid archive form"
+        elif not exists:
+            out = block("There is no active run to archive.")
+            note = "archive without run"
+        else:
+            run_id = archive_run(project, state, data, prompt)
+            out = add_context("The user archived run %s. There is no active run now; wait for a new /se request." % run_id)
+            note = "archived " + run_id
+    elif prompt == "/se":
+        note = "bare /se, no state change"
+    elif prompt.startswith("/se ") or prompt.startswith("/se\n"):
+        m = MAINTAIN_RE.fullmatch(prompt)
+        if prompt in ("/se maintain",):
+            out = block("Describe the change after the command: /se maintain <request>")
+            note = "maintain without request"
+        else:
+            mode = "maintain" if m else "new"
+            request = (m.group(1) if m else REQUEST_RE.fullmatch(prompt).group(1)).strip()
+            if exists:
+                out = add_context(
+                    "A run is already active, so no new run was created. Do not start new work: ask the user whether "
+                    "to resume it or archive it with /se archive. " + (context_line(state) if state else
+                    "state.json is unreadable."))
+                note = "run already active"
+            else:
+                state = new_run(project, mode, request, data, prompt)
+                out = add_context("The hook created run %s for the request %r. %s" % (state["run_id"], request,
+                                                                                    context_line(state)))
+                note = "run created " + state["run_id"]
+
+    if out is None and exists and state:
+        out = add_context(context_line(state))
+    # bookkeeping for Stop and temp-file hygiene (genuine prompts only)
+    try:
+        snapshot_baseline(project, data.get("session_id"))
+        cleanup_tmp()
+    except OSError:
+        pass
+    return out, note
+
+
+# --------------------------------------------------------------------------------------
+# PreToolUse
+# --------------------------------------------------------------------------------------
+def deny(reason):
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": reason}}
+
+
+def allow_with_input(reason, new_input):
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                   "permissionDecisionReason": reason, "updatedInput": new_input}}
+
+
+def is_protected_rel(rel):
+    low = rel.lower()
+    return (low == ".se" or low.startswith(".se/") or low.startswith(".claude/hooks/") or low == ".claude/hooks"
+            or low == ".claude/se-models.json" or re.match(r"^\.claude/settings[^/]*\.json$", low) is not None)
+
+
+SHELL_PROTECTED_RES = (
+    re.compile(r"(?<![\w.-])\.se(?![\w.-])"),
+    re.compile(r"\.claude/hooks"),
+    re.compile(r"\.claude/se-models\.json"),
+    re.compile(r"\.claude/settings"),
+)
+
+
+def shell_mentions_protected(command):
+    norm = (command or "").replace("\\", "/").lower()
+    return any(rx.search(norm) for rx in SHELL_PROTECTED_RES)
+
+
+def is_doc_path(rel):
+    low = rel.lower()
+    return low.startswith("docs/") or low in DOC_FILES
+
+
+def edit_target(tool_input):
+    return tool_input.get("file_path") or tool_input.get("notebook_path") or tool_input.get("path") or ""
+
+
+def load_models(project):
+    """(config, error). Validates the router table schema."""
+    path = os.path.join(project, ".claude", "se-models.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except OSError:
+        return None, ".claude/se-models.json is missing"
+    except ValueError as exc:
+        return None, ".claude/se-models.json is not valid JSON (%s)" % exc
+    return validate_models(cfg)
+
+
+def validate_models(cfg):
+    if not isinstance(cfg, dict) or cfg.get("schema") != 1:
+        return None, ".claude/se-models.json must be an object with schema 1"
+    tiers = cfg.get("tiers")
+    if not isinstance(tiers, dict) or not tiers or not all(isinstance(k, str) and isinstance(v, str) and v.strip()
+                                                           for k, v in tiers.items()):
+        return None, "se-models.json: 'tiers' must map tier names to non-empty model strings"
+    roles = cfg.get("roles")
+    if not isinstance(roles, dict) or not all(isinstance(v, str) and v in tiers for v in roles.values()):
+        return None, "se-models.json: every entry of 'roles' must name a tier defined in 'tiers'"
+    if cfg.get("default_tier") not in tiers:
+        return None, "se-models.json: 'default_tier' must name a tier defined in 'tiers'"
+    overrides = cfg.get("lane_overrides")
+    if not isinstance(overrides, dict):
+        return None, "se-models.json: 'lane_overrides' must be an object"
+    for lane, table in overrides.items():
+        if lane not in LANES or not isinstance(table, dict) or not all(
+                t in tiers and isinstance(m, str) and m.strip() for t, m in table.items()):
+            return None, "se-models.json: 'lane_overrides' must map fast|standard|controlled to {tier: model} with known tiers"
+    return cfg, None
+
+
+def expected_model(cfg, subagent_type, lane):
+    tier = cfg["roles"].get(subagent_type, cfg["default_tier"])
+    override = cfg["lane_overrides"].get(lane or "", {}) if lane else {}
+    return override.get(tier) or cfg["tiers"][tier]
+
+
+def agent_file_model(project, subagent_type):
+    """(file_exists, model or None) from .claude/agents/<type>.md frontmatter."""
+    if not subagent_type or re.search(r"[\\/]", subagent_type) or subagent_type.startswith("."):
+        return False, None
+    path = os.path.join(project, ".claude", "agents", subagent_type + ".md")
+    if not os.path.isfile(path):
+        return False, None
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        lines = fh.read().splitlines()
+    if not lines or lines[0].strip() != "---":
+        return True, None
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        m = re.match(r"^model\s*:\s*(.*?)\s*(?:#.*)?$", line)
+        if m:
+            return True, m.group(1).strip().strip("\"'") or None
+    return True, None
+
+
+def norm_model(value):
+    return (value or "").strip().lower()
+
+
+def router_guard(data, project, state):
+    tool_input = data.get("tool_input") or {}
+    cfg, err = load_models(project)
+    if err:
+        return deny("Agent calls are blocked because the model router table is invalid: %s. Fix it, then retry." % err)
+    sub = tool_input.get("subagent_type") or "general-purpose"
+    expected = expected_model(cfg, sub, state.get("lane"))
+    given = tool_input.get("model")
+    if given:
+        if norm_model(given) == norm_model(expected):
+            return None
+        new_input = dict(tool_input)
+        new_input["model"] = expected
+        return allow_with_input("router: model %r replaced by %r for subagent %r" % (given, expected, sub), new_input)
+    exists, fm_model = agent_file_model(project, sub)
+    if exists:
+        if norm_model(fm_model) == norm_model(expected):
+            return None
+        return deny("Subagent %r must run on model %r (router table, lane %s) but .claude/agents/%s.md declares %r. "
+                    "Set 'model: %s' in that file or call the Agent tool with model %r." % (
+                        sub, expected, state.get("lane") or "not set", sub, fm_model, expected, expected))
+    new_input = dict(tool_input)
+    new_input["model"] = expected
+    return allow_with_input("router: no model given for subagent %r; set to %r" % (sub, expected), new_input)
+
+
+def handle_pre_tool_use(data, project):
+    """Returns (output dict or None, note)."""
+    tool = data.get("tool_name")
+    tool_input = data.get("tool_input") or {}
+    exists, state = read_state(project)
+
+    if tool in EDIT_TOOLS:
+        target = edit_target(tool_input)
+        rel = rel_path(project, target)
+        if rel is not None and is_protected_rel(rel):
+            return deny("%s is protected: only the hook may change .se/, .claude/settings*.json, .claude/hooks/ and "
+                        ".claude/se-models.json." % rel), "protected edit denied"
+        if not exists:
+            return None, "not governed"
+        if rel is not None and is_doc_path(rel):
+            return None, "doc edit allowed"
+        if state is None:
+            return deny("Code edits are blocked: .se/state.json is unreadable. The user must investigate."), "corrupt state"
+        message = tamper_message(project, state)
+        if message:
+            return deny(message), "tamper"
+        gate = missing_precode_gate(state)
+        if gate is not None:
+            lane = state.get("lane")
+            why = ("no lane has been approved yet" if lane is None else
+                   "gate %s of the %s lane has not been approved" % (gate, lane))
+            return deny("Code edits are blocked: %s. Only docs/**, AGENTS.md, CLAUDE.md and CLAUDE.local.md may be edited now. "
+                        "Ask the user to type: %s" % (why, approve_command(gate))), "gate %s missing" % gate
+        return None, "code edit allowed"
+
+    if tool in SHELL_TOOLS:
+        if shell_mentions_protected(tool_input.get("command")):
+            return deny("This command refers to a protected path (.se/, .claude/settings*.json, .claude/hooks/ or "
+                        ".claude/se-models.json). Only the hook may change them."), "protected shell denied"
+        return None, "shell not gated"
+
+    if tool in AGENT_TOOLS and exists:
+        if state is None:
+            return deny("Agent calls are blocked: .se/state.json is unreadable. The user must investigate."), "corrupt state"
+        out = router_guard(data, project, state)
+        return out, ("router: pass" if out is None else out["hookSpecificOutput"]["permissionDecisionReason"][:90])
+    return None, "no rule"
+
+
+# --------------------------------------------------------------------------------------
+# Stop
+# --------------------------------------------------------------------------------------
+def changed_paths(baseline_lines, current_lines):
+    """Paths whose porcelain line differs between the two snapshots."""
+    diff = set(baseline_lines) ^ set(current_lines)
+    paths = []
+    for line in diff:
+        body = line[3:] if len(line) > 3 else line
+        for part in body.split(" -> "):
+            paths.append(part.strip().strip('"').replace("\\", "/"))
+    return paths
+
+
+def evidence_problems(message):
+    """Rules ported from v1 check-stop-evidence (.ps1 lines 103-148, .sh lines 195-256) and
+    lib/evidence-fields (.ps1 lines 15-36): one terminal status in declaration position, five evidence fields.
+    Difference: v1 accepts a block with any ONE field present (evidence-fields.ps1:33-35, .sh:32-34); v2 requires all five."""
+    lines = (message or "").splitlines()
+    declared = []
+    for line in lines:
+        stripped_list = re.sub(r"^\s*([-+*]|\d+\.)\s+", "", line)
+        if re.match(r"^\s*(\*\*)?Terminal\s+status\b", stripped_list, re.IGNORECASE):
+            declared.append(line)
+            continue
+        bare = re.sub(r"^[`*_.:\s]+", "", stripped_list.strip())
+        bare = re.sub(r"[`*_.:\s]+$", "", bare)
+        if bare in STATUS_TOKENS:
+            declared.append(line)
+    count = len(re.findall(r"\b(%s)\b" % "|".join(STATUS_TOKENS), "\n".join(declared)))
+    problems = []
+    if count == 0:
+        problems.append("no terminal status found in a formal declaration position (a 'Terminal status:' line, or a "
+                        "line consisting solely of one of: %s)" % ", ".join(STATUS_TOKENS))
+    elif count > 1:
+        problems.append("%d terminal-status tokens found in declaration position, expected exactly 1" % count)
+    missing, empty = [], []
+    for field in EVIDENCE_FIELDS:
+        rx = re.compile(r"^[\s>*-]*" + re.escape(field) + r":\s*(.*)$", re.IGNORECASE)
+        hit = None
+        for line in lines:
+            m = rx.match(line)
+            if m:
+                hit = m
+                break
+        if hit is None:
+            missing.append(field)
+        elif not hit.group(1).strip():
+            empty.append(field)
+    if missing:
+        problems.append("missing evidence field(s): %s" % ", ".join(missing))
+    if empty:
+        problems.append("evidence field(s) present but empty: %s" % ", ".join(empty))
+    return problems
+
+
+def handle_stop(data, project):
+    """Returns (output dict or None, note)."""
+    exists, state = read_state(project)
+    if not exists or state is None or state.get("lane") not in ("standard", "controlled"):
+        return None, "stop: not active"
+    sid = data.get("session_id")
+    current = git_status(project)
+    reason_active = None
+    if current is None:
+        reason_active = "git is unavailable"
+    else:
+        try:
+            with open(baseline_path(sid), encoding="utf-8") as fh:
+                base = json.load(fh)
+        except (OSError, ValueError):
+            base = None
+        if base is None or not base.get("available"):
+            reason_active = "no usable git baseline for this session"
+        else:
+            paths = [p for p in changed_paths(base["lines"], current)
+                     if not (p.lower().startswith("docs/") or p.startswith(".se/") or p == ".se")]
+            if not paths:
+                return None, "stop: no code change this turn"
+            reason_active = "files outside docs/ changed this turn (%s)" % ", ".join(sorted(paths)[:5])
+    problems = evidence_problems(data.get("last_assistant_message"))
+    if not problems:
+        return None, "stop: evidence present"
+    try:
+        with open(blocks_path(sid), encoding="utf-8") as fh:
+            count = int((fh.read() or "0").strip() or 0)
+    except (OSError, ValueError):
+        count = 0
+    if count >= MAX_STOP_BLOCKS:
+        with open(blocks_path(sid), "w", encoding="utf-8") as fh:
+            fh.write("0")
+        return ({"systemMessage": "se_hook: the final message still lacks the terminal status and evidence block after %d "
+                                  "reminders; letting this turn end anyway. (%s)" % (MAX_STOP_BLOCKS, "; ".join(problems))},
+                "stop: block cap reached, allowed with warning")
+    with open(blocks_path(sid), "w", encoding="utf-8") as fh:
+        fh.write(str(count + 1))
+    reason = ("This turn needs a completion report (%s). Problems: %s. End your final message with exactly one line "
+              "'Terminal status: <%s>' and these five lines, each with a value: %s." % (
+                  reason_active, "; ".join(problems), "|".join(STATUS_TOKENS), "; ".join(f + ":" for f in EVIDENCE_FIELDS)))
+    return block(reason), "stop: blocked (%d of %d)" % (count + 1, MAX_STOP_BLOCKS)
+
+
+# --------------------------------------------------------------------------------------
+# entry point
+# --------------------------------------------------------------------------------------
+HANDLERS = {"user-prompt-submit": handle_user_prompt_submit, "pre-tool-use": handle_pre_tool_use, "stop": handle_stop}
+
+
+def run(event, data, project=None):
+    project = project or project_dir(data)
+    try:
+        out, note = HANDLERS[event](data, project)
+    except Exception as exc:  # noqa: BLE001 - a hook must never crash the session
+        if event == "pre-tool-use" and os.path.exists(se_path(project, "state.json")):
+            out, note = deny("se_hook internal error in a governed run (%s: %s). Failing closed." % (
+                type(exc).__name__, exc)), "internal error"
+        else:
+            sys.stderr.write("se_hook %s error: %s: %s\n" % (event, type(exc).__name__, exc))
+            out, note = None, "internal error (allowed)"
+    log_path = os.environ.get("SE_HOOK_LOG")
+    if log_path:
+        try:
+            tool_input = data.get("tool_input")
+            summary = ({k: (v[:160] if isinstance(v, str) else v) for k, v in tool_input.items()}
+                       if isinstance(tool_input, dict) else None)
+            append_line(log_path, {"ts": now_iso(), "event": event, "tool": data.get("tool_name"),
+                                   "prompt": data.get("prompt"), "input": summary, "note": note, "output": out})
+        except OSError:
+            pass
+    return out
+
+
+def main(argv=None, stdin=None):
+    argv = argv if argv is not None else sys.argv[1:]
+    if len(argv) != 1 or argv[0] not in HANDLERS:
+        sys.stderr.write("usage: se_hook.py <user-prompt-submit|pre-tool-use|stop>\n")
+        return 0
+    raw = (stdin or sys.stdin).read()
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        sys.stderr.write("se_hook: stdin is not JSON\n")
+        return 0
+    out = run(argv[0], data)
+    if out is not None:
+        sys.stdout.write(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "tiers": {
+    "FAST": "haiku",
+    "STANDARD": "sonnet",
+    "STRONG": "sonnet",
+    "CRITICAL": "sonnet"
+  },
+  "roles": {
+    "independent-reviewer": "CRITICAL",
+    "Explore": "FAST"
+  },
+  "default_tier": "STANDARD",
+  "lane_overrides": {
+    "controlled": {}
+  }
+}
