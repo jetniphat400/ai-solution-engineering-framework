@@ -1,5 +1,6 @@
 """Unit tests for se_hook.py. Run: python -m unittest discover -s ai-engineering/hooks/tests -v
-Synthetic stdin objects, temp dirs only (nothing is written to the repo). Python 3.8+, standard library."""
+Synthetic stdin objects; scratch dirs live under <repo>/_work/tmp (git-ignored) and are removed after every test.
+Python 3.8+, standard library."""
 import ast
 import io
 import json
@@ -7,7 +8,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 
@@ -18,6 +18,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, HOOKS_DIR)
 import se_hook as se  # noqa: E402
 
+SCRATCH_ROOT = os.path.join(REPO, "_work", "tmp", "se_ut")
 TEMPLATE_MODELS = os.path.join(REPO, "templates", "project", ".claude", "se-models.json")
 GOOD_REPORT = (
     "Done.\n\nTerminal status: DONE_VERIFIED\n\nCommand or procedure: python -m unittest\nResult: 12 tests passed\n"
@@ -37,18 +38,36 @@ def force_rmtree(path):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        self.root = tempfile.mkdtemp(prefix="se_ut_")
+        os.makedirs(SCRATCH_ROOT, exist_ok=True)
+        self.root = os.path.join(SCRATCH_ROOT, "t%d_%d" % (os.getpid(), id(self)))
+        self.addCleanup(self._prune_scratch_root)
         self.addCleanup(force_rmtree, self.root)
         self.proj = os.path.join(self.root, "proj")
-        self.tmp = os.path.join(self.root, "tmp")
+        self.tmp = os.path.join(self.proj, ".se", "tmp")      # where the hook keeps its own temp files
         os.makedirs(self.proj)
-        os.makedirs(self.tmp)
-        self._saved = {k: os.environ.get(k) for k in ("SE_HOOK_TMPDIR", "CLAUDE_PROJECT_DIR", "SE_HOOK_LOG")}
-        os.environ["SE_HOOK_TMPDIR"] = self.tmp
+        self._saved = {k: os.environ.get(k) for k in ("CLAUDE_PROJECT_DIR", "SE_HOOK_LOG", "GIT_CEILING_DIRECTORIES")}
+        os.environ["GIT_CEILING_DIRECTORIES"] = self.root     # a project without its own .git must not find the outer repo
         os.environ["CLAUDE_PROJECT_DIR"] = self.proj
         os.environ.pop("SE_HOOK_LOG", None)
         self.addCleanup(self._restore)
         self.n = 0
+
+    @staticmethod
+    def _prune_scratch_root():
+        try:
+            os.rmdir(SCRATCH_ROOT)        # only succeeds when empty
+        except OSError:
+            pass
+
+    def tree(self):
+        """Every file and directory under the project (not .git), as sorted relative paths."""
+        out = []
+        for dirpath, dirnames, filenames in os.walk(self.proj):
+            if ".git" in dirnames:
+                dirnames.remove(".git")
+            for n in dirnames + filenames:
+                out.append(os.path.relpath(os.path.join(dirpath, n), self.proj).replace("\\", "/"))
+        return sorted(out)
 
     def _restore(self):
         for k, v in self._saved.items():
@@ -152,12 +171,64 @@ class UserPromptSubmitTests(Base):
                 self.assertIn("ignored", note)
         self.assertEqual(self.state(), before)
         self.assertEqual([r["event"] for r in self.log()], ["run_created"])
-        self.assertEqual(os.listdir(self.tmp) and [n for n in os.listdir(self.tmp) if "-baseline" in n] != [], True)
+        self.assertTrue([n for n in os.listdir(self.tmp) if "-baseline" in n])
 
     def test_synthetic_turn_does_not_touch_baseline_or_tmp(self):
-        before = sorted(os.listdir(self.tmp))
         self.ups("<task-notification>/se approve G0 standard")
-        self.assertEqual(sorted(os.listdir(self.tmp)), before)
+        self.assertEqual(self.tree(), [])
+        self.start()
+        before = self.tree()
+        self.ups("<task-notification>/se approve G0 standard")
+        self.assertEqual(self.tree(), before)
+
+    def test_not_governed_writes_nothing_on_any_event(self):
+        self.assertEqual(self.tree(), [])
+        self.ups("hello there")
+        self.ups("/se approve G1")
+        self.ups("/se")
+        self.ups("/se maintain")
+        self.ups("/se archive")
+        self.assertIsNone(self.pre("Write", file_path=self.abs("src/a.py"), content="x"))
+        self.assertIsNone(self.stop("anything"))
+        se.main(["pre-tool-use"], io.StringIO("not json"))
+        se.main(["user-prompt-submit"], io.StringIO("not json"))
+        self.assertEqual(self.tree(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.proj, ".se")))
+
+    def test_governed_writes_temp_files_only_under_se_tmp(self):
+        self.start()
+        force_rmtree(self.tmp)
+        os.remove(os.path.join(self.proj, ".se", ".gitignore"))
+        before = set(self.tree())
+        self.ups("a plain prompt")
+        new = set(self.tree()) - before
+        self.assertTrue(new)
+        for rel in new:
+            self.assertTrue(rel.startswith(".se/"), rel)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "s1-baseline.json")))
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "s1-blocks.txt")))
+
+    def test_se_gitignore_ignores_tmp_and_project_gitignore_is_untouched(self):
+        self.write(".gitignore", "node_modules/\n")
+        self.start()
+        self.ups("go")
+        gi = os.path.join(self.proj, ".se", ".gitignore")
+        with open(gi, encoding="utf-8") as fh:
+            self.assertEqual([ln.strip() for ln in fh.read().splitlines()], ["tmp/"])
+        self.ups("again")
+        with open(gi, encoding="utf-8") as fh:
+            self.assertEqual(fh.read().count("tmp/"), 1)
+        with open(os.path.join(self.proj, ".gitignore"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "node_modules/\n")
+
+    def test_se_gitignore_keeps_existing_lines(self):
+        self.start()
+        gi = os.path.join(self.proj, ".se", ".gitignore")
+        with open(gi, "w", encoding="utf-8") as fh:
+            fh.write("keep-me\n")
+        self.ups("go")
+        with open(gi, encoding="utf-8") as fh:
+            self.assertEqual(fh.read().split(), ["keep-me", "tmp/"])
 
     # (setup gates, prompt, expect recorded?)
     APPROVAL_TABLE = [
@@ -703,6 +774,12 @@ class StopTests(Base):
             os.remove(os.path.join(self.tmp, name))
         self.assertEqual(self.stop("done")["decision"], "block")
 
+    def test_stop_ignores_changes_under_se(self):
+        self.governed_standard()
+        self.write(".se/extra.txt", "x\n")
+        self.write(".se/tmp/scratch.txt", "x\n")
+        self.assertIsNone(self.stop("just chatting"))
+
     def test_evidence_rules(self):
         ok = se.evidence_problems(GOOD_REPORT)
         self.assertEqual(ok, [])
@@ -727,21 +804,72 @@ class StopTests(Base):
 
 
 class HousekeepingAndCliTests(Base):
-    def test_ttl_cleanup_only_removes_old_prefixed_files(self):
+    def test_ttl_cleanup_only_prunes_old_files_inside_se_tmp(self):
         old = time.time() - 8 * 24 * 3600
-        names = {"se-hook-old.txt": old, "se-hook-new.txt": time.time(), "other-old.txt": old, "se-hooks-not-prefix": old,
-                 "xse-hook-old.txt": old}
-        for name, mtime in names.items():
+        os.makedirs(self.tmp)
+        for name, mtime in {"old.txt": old, "new.txt": time.time()}.items():
             p = os.path.join(self.tmp, name)
             with open(p, "w") as fh:
                 fh.write("x")
             os.utime(p, (mtime, mtime))
-        os.makedirs(os.path.join(self.tmp, "se-hook-dir"))
-        os.utime(os.path.join(self.tmp, "se-hook-dir"), (old, old))
-        removed = se.cleanup_tmp()
-        self.assertEqual(sorted(removed), ["se-hook-old.txt"])
-        remaining = set(os.listdir(self.tmp))
-        self.assertEqual(remaining, {"se-hook-new.txt", "other-old.txt", "se-hooks-not-prefix", "xse-hook-old.txt", "se-hook-dir"})
+        os.makedirs(os.path.join(self.tmp, "olddir"))
+        os.utime(os.path.join(self.tmp, "olddir"), (old, old))
+        outside = os.path.join(self.proj, ".se", "old-but-outside.txt")
+        with open(outside, "w") as fh:
+            fh.write("x")
+        os.utime(outside, (old, old))
+        removed = se.cleanup_tmp(self.proj)
+        self.assertEqual(removed, ["old.txt"])
+        self.assertEqual(set(os.listdir(self.tmp)), {"new.txt", "olddir"})
+        self.assertTrue(os.path.exists(outside))
+
+    def test_cleanup_without_tmp_dir_is_a_noop(self):
+        self.assertEqual(se.cleanup_tmp(self.proj), [])
+        self.assertEqual(self.tree(), [])
+
+    def test_no_system_temp_or_env_override_in_source(self):
+        with open(os.path.join(HOOKS_DIR, "se_hook.py"), encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertNotIn("tempfile", src)
+        self.assertNotIn("SE_HOOK_TMPDIR", src)
+
+    def _main_with(self, event, raw, project_env):
+        old_env = os.environ.get("CLAUDE_PROJECT_DIR")
+        if project_env is None:
+            os.environ.pop("CLAUDE_PROJECT_DIR", None)
+        else:
+            os.environ["CLAUDE_PROJECT_DIR"] = project_env
+        out, old = io.StringIO(), sys.stdout
+        sys.stdout = out
+        try:
+            code = se.main([event], io.StringIO(raw))
+        finally:
+            sys.stdout = old
+            if old_env is not None:
+                os.environ["CLAUDE_PROJECT_DIR"] = old_env
+        return code, out.getvalue()
+
+    def test_malformed_pre_tool_use_stdin_governed_is_denied(self):
+        self.start()
+        code, text = self._main_with("pre-tool-use", "{not json", self.proj)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.verdict(json.loads(text)), "deny")
+        self.assertIn("governed", self.reason(json.loads(text)))
+
+    def test_malformed_pre_tool_use_stdin_not_governed_is_allowed(self):
+        code, text = self._main_with("pre-tool-use", "{not json", self.proj)
+        self.assertEqual((code, text), (0, ""))
+        self.assertEqual(self.tree(), [])
+
+    def test_malformed_pre_tool_use_stdin_with_project_dir_unset_is_allowed(self):
+        self.start()                  # governed, but governance cannot be determined without CLAUDE_PROJECT_DIR
+        code, text = self._main_with("pre-tool-use", "{not json", None)
+        self.assertEqual((code, text), (0, ""))
+
+    def test_malformed_stdin_on_other_events_is_never_denied(self):
+        self.start()
+        for event in ("user-prompt-submit", "stop"):
+            self.assertEqual(self._main_with(event, "{not json", self.proj), (0, ""))
 
     def test_cli_main_roundtrip(self):
         self.start()
@@ -797,6 +925,10 @@ class HousekeepingAndCliTests(Base):
         with open(path, encoding="utf-8") as fh:
             cfg = json.load(fh)
         self.assertEqual(sorted(cfg["hooks"]), ["PreToolUse", "Stop", "UserPromptSubmit"])
+        matcher = cfg["hooks"]["PreToolUse"][0]["matcher"].split("|")
+        for tool in ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell", "Agent", "Task"):
+            self.assertIn(tool, matcher)
+        self.assertEqual(cfg["hooks"]["PreToolUse"][0]["hooks"][0].get("onFailure"), "block")
         for event, groups in cfg["hooks"].items():
             hooks = [h for g in groups for h in g["hooks"]]
             self.assertEqual(len(hooks), 1, event)

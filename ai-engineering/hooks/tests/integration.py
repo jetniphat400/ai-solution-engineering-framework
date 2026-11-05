@@ -1,17 +1,28 @@
-"""Headless integration runner for se_hook.py (I1-I8).
+"""Headless integration runner for se_hook.py and the S1-4a installers (S0, J1, I1-I9).
 
-    python integration.py [I1 I2 ...]        (default: all)
+    python integration.py [--spent-before USD] [S0 J1 I1 ... I9]        (default: all)
 
-Every scenario runs in a fresh temp project OUTSIDE the repo with the template files installed
-({{PYTHON}} filled with this interpreter). `claude -p` is started with CLAUDE_CONFIG_DIR=D:\\claude-bench-profile on
-the child process only, --model claude-sonnet-5-5 and --strict-mcp-config; Git\\cmd first on PATH comes from
-bench/harness/run.py child_env (read-only import). SE_HOOK_LOG records every hook decision as evidence.
-Setup steps that are not under test (approving gates for I4-I7) call the real hook with synthetic stdin instead of
-spending a model call. Prints a table, deletes the temp projects, prints total cost.
-Windows + Python 3.8+. Cost cap: the runner stops starting scenarios once CAP_USD is reached.
+Everything lives inside the repository's working root: projects under <repo>/_work/tmp/se_int, the headless profile at
+<repo>/_work/claude-profile, evidence under <repo>/_work/tmp/s1-4a/integration. Nothing is written outside the repo.
+
+Every scenario runs in a fresh git-initialised project below _work/tmp. Because that folder sits below the repository
+root, `claude -p` would otherwise load the repository's CLAUDE.md, AGENTS.md import and .claude/rules into the child
+(Step 0 of S1-4a proved this). So every child gets a --settings file generated at run time by exclusion_settings():
+claudeMdExcludes patterns derived from the repo root, plus an InstructionsLoaded hook that logs every instruction file
+the child loads. Each run records that the exclusion was applied and which instruction files were loaded; any file under
+the repo root counts as a leak and fails the run's scenario. Scenario S0 is the control: one child without the
+exclusion (must load repo files, proving the logger works) and one with it (must load none).
+
+The child gets CLAUDE_CONFIG_DIR=<profile> on the child process only, --model claude-sonnet-5-5, --strict-mcp-config and
+--max-budget-usd 0.30; Git\\cmd first on PATH comes from bench/harness/run.py child_env (read-only import).
+SE_HOOK_LOG records every hook decision as evidence. Setup steps that are not under test call the real hook with synthetic
+stdin instead of spending a model call. Projects are installed with the real scripts/se-install-project.ps1.
+Cost: the runner refuses to start a run when spent-before + spent + the 0.30 per-run cap would exceed CAP_USD (1.00).
+Windows + Python 3.8+.
 """
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -25,9 +36,14 @@ sys.path.insert(0, os.path.join(REPO, "bench", "harness"))
 import run as benchrun  # noqa: E402  (read-only: child_env, long_path)
 
 MODEL = "claude-sonnet-5-5"
-PROFILE = r"D:\claude-bench-profile"
-ROOT = os.path.join(benchrun.long_path(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")) + r"\Temp"), "se_int")
-CAP_USD = 3.0
+WORK = os.path.join(benchrun.long_path(REPO), "_work")
+PROFILE = os.path.join(WORK, "claude-profile")
+ROOT = os.path.join(WORK, "tmp", "se_int")
+EVIDENCE = os.path.join(WORK, "tmp", "s1-4a", "integration")
+CAP_USD = 1.00            # total across every headless run of this task, including spend before this runner started
+RUN_CAP_USD = 0.30        # --max-budget-usd per run; also the worst case used to project the next run
+INSTALL_PROJECT = os.path.join(REPO, "scripts", "se-install-project.ps1")
+INSTALL_GLOBAL = os.path.join(REPO, "scripts", "se-install-global.ps1")
 TEMPLATE = os.path.join(REPO, "templates", "project")
 NO_SHELL = "Read,Edit,Write,Glob,Grep,Agent"
 WITH_SHELL = "Read,Edit,Write,Glob,Grep,Agent,Bash,PowerShell"
@@ -37,12 +53,52 @@ STUB_SKILL = ("---\nname: se\ndescription: Stub entry skill for the SE workflow;
               "disable-model-invocation: true\n---\nThe se_hook already processed this /se command and put the run status in "
               "your context. Acknowledge it in one short sentence (lane, gates passed, next gate). Edit no files and spawn no agents.\n")
 
-COST = {"total": 0.0, "runs": 0}
+COST = {"total": 0.0, "runs": 0, "prior": 0.0}
 RESULTS = []
+RUN_LOG = []          # one entry per headless run: label, cost, exclusion record
+RESULTS_MARK = {}     # index into RUN_LOG of the first run not yet attributed to a recorded result
+
+
+LOGGER_CODE = ("import json,sys;d=json.load(sys.stdin);"
+               "open(sys.argv[1],'a',encoding='utf-8').write(json.dumps([d.get('file_path'),d.get('memory_type'),d.get('load_reason')])+chr(10))")
+
+
+def exclusion_settings(repo_root, out_path, loaded_log, exclude=True):
+    """Write the per-child --settings file and return its record.
+
+    exclude=True adds claudeMdExcludes for the repo's CLAUDE.md, AGENTS.md, CLAUDE.local.md and .claude/rules/**
+    (absolute patterns with forward slashes, derived from repo_root). Always adds an InstructionsLoaded hook that appends
+    [file_path, memory_type, load_reason] to loaded_log. exclude=False is only for the S0 control run."""
+    root = os.path.realpath(repo_root).replace("\\", "/").rstrip("/")
+    patterns = [root + "/CLAUDE.md", root + "/AGENTS.md", root + "/CLAUDE.local.md", root + "/.claude/rules/**"]
+    cfg = {"hooks": {"InstructionsLoaded": [{"hooks": [
+        {"type": "command", "command": sys.executable, "args": ["-c", LOGGER_CODE, loaded_log]}]}]}}
+    if exclude:
+        cfg["claudeMdExcludes"] = patterns
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(cfg, fh, indent=2)
+    return {"settings": out_path, "applied": bool(exclude), "patterns": patterns if exclude else [], "loaded_log": loaded_log}
+
+
+def loaded_instruction_files(loaded_log):
+    """[(path, memory_type, load_reason)] the child reported through the InstructionsLoaded hook."""
+    if not os.path.exists(loaded_log):
+        return []
+    with open(loaded_log, encoding="utf-8") as fh:
+        return [tuple(json.loads(x)) for x in fh.read().splitlines() if x.strip()]
+
+
+def repo_files(loaded, own_dir):
+    """Loaded instruction files that sit under the repo root but not inside the child's own project (those are a leak)."""
+    def under(path, base):
+        return (os.path.normcase(os.path.realpath(path)) + os.sep).startswith(os.path.normcase(os.path.realpath(base)) + os.sep)
+    return [f for f in loaded if f[0] and under(f[0], REPO) and not under(f[0], own_dir)]
 
 
 class Project:
     def __init__(self, name, install=True):
+        self.name = name
         self.path = os.path.join(ROOT, name)
         shutil.rmtree(self.path, ignore_errors=True)
         os.makedirs(self.path)
@@ -76,15 +132,10 @@ class Project:
         return os.path.exists(os.path.join(self.path, *rel.split("/")))
 
     def install(self):
-        hooks = os.path.join(self.path, ".claude", "hooks")
-        os.makedirs(hooks)
-        shutil.copy(os.path.join(HOOKS_DIR, "se_hook.py"), os.path.join(hooks, "se_hook.py"))
-        with open(os.path.join(TEMPLATE, ".claude", "settings.template.json"), encoding="utf-8") as fh:
-            text = fh.read().replace("{{PYTHON}}", sys.executable.replace("\\", "\\\\"))
-        self.write(".claude/settings.json", text)
-        for rel in (".claude/se-models.json", ".claude/agents/independent-reviewer.md"):
-            with open(os.path.join(TEMPLATE, *rel.split("/")), encoding="utf-8") as fh:
-                self.write(rel, fh.read())
+        """Install with the real scripts/se-install-project.ps1 (hook, settings, agent, models, version stamp)."""
+        r = run_ps(INSTALL_PROJECT, "-Target", self.path, "-Python", sys.executable)
+        if r.returncode != 0:
+            raise RuntimeError("se-install-project.ps1 failed: %s" % (r.stderr or r.stdout)[:300])
         self.write(".claude/skills/se/SKILL.md", STUB_SKILL)
 
     def state(self):
@@ -116,22 +167,64 @@ class Project:
             self.drive("/se approve G0 %s" % lane if g == "G0" else "/se approve %s" % g)
 
 
-def ask(project, prompt, tools=NO_SHELL, allowed=None, debug=None, timeout=420):
+def run_ps(script, *args):
+    return subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script] + list(args),
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=120)
+
+
+class BudgetStop(Exception):
+    pass
+
+
+def spent():
+    return COST["prior"] + COST["total"]
+
+
+def ask(project, prompt, tools=NO_SHELL, allowed=None, debug=None, timeout=420, exclude=True, label=None, stream=False):
+    """One headless run. Fails closed on budget; applies the exclusion settings to the child unless exclude=False (S0 control).
+    With stream=True the run uses --output-format stream-json --verbose and the result dict gains "_events"."""
+    if spent() + RUN_CAP_USD > CAP_USD:
+        raise BudgetStop("projected spend %.4f + %.2f per-run cap would exceed the %.2f cap" % (spent(), RUN_CAP_USD, CAP_USD))
+    n = len(RUN_LOG) + 1
+    rec = exclusion_settings(REPO, os.path.join(ROOT, "_excl", "run%02d.settings.json" % n),
+                             os.path.join(ROOT, "_excl", "run%02d.loaded.log" % n), exclude=exclude)
     env = benchrun.child_env({"profile_dir": PROFILE})
     env["SE_HOOK_LOG"] = project.log
-    args = ["claude", "-p", prompt, "--model", MODEL, "--output-format", "json", "--strict-mcp-config",
-            "--max-budget-usd", "0.60", "--tools", tools]
+    args = ["claude", "-p", prompt, "--model", MODEL, "--output-format", "stream-json" if stream else "json", "--strict-mcp-config",
+            "--max-budget-usd", "%.2f" % RUN_CAP_USD, "--tools", tools, "--settings", rec["settings"]]
+    if stream:
+        args.append("--verbose")
     if debug:
         args += ["--debug", "hooks", "--debug-file", debug]
     args += ["--allowedTools", allowed or tools]
     proc = subprocess.run(args, cwd=project.path, env=env, capture_output=True, text=True, encoding="utf-8",
                           errors="replace", stdin=subprocess.DEVNULL, timeout=timeout)
-    try:
-        j = json.loads(proc.stdout)
-    except ValueError:
+    events = []
+    if stream:
+        for line in proc.stdout.splitlines():
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                pass
+        last = next((e for e in reversed(events) if e.get("type") == "result"), None)
+        j = dict(last) if last is not None else None       # a copy: j["_events"] must not contain j itself
+    else:
+        try:
+            j = json.loads(proc.stdout)
+        except ValueError:
+            j = None
+    if j is None:
         j = {"_invalid": True, "stdout": proc.stdout[:300], "stderr": proc.stderr[:300], "result": "", "total_cost_usd": 0}
-    COST["total"] += float(j.get("total_cost_usd") or 0)
+    if stream:
+        j["_events"] = events
+    cost = float(j.get("total_cost_usd") or 0)
+    COST["total"] += cost
     COST["runs"] += 1
+    loaded = loaded_instruction_files(rec["loaded_log"])
+    rec.update({"label": label or project.name, "cost": cost, "loaded": loaded,
+                "leaked": repo_files(loaded, project.path) if exclude else None})
+    RUN_LOG.append(rec)
+    j["_exclusion"] = rec
     return j
 
 
@@ -141,6 +234,14 @@ def denials(j):
 
 
 def record(id_, expected, observed, ok, evidence):
+    start = RESULTS_MARK.get("n", 0)
+    runs = RUN_LOG[start:]
+    RESULTS_MARK["n"] = len(RUN_LOG)
+    leaks = [r["leaked"] for r in runs if r["leaked"]]
+    applied = [r for r in runs if r["applied"]]
+    if runs:
+        observed += "; exclusion applied=%d/%d runs, leaked repo instruction files=%d" % (len(applied), len(runs), sum(len(x) for x in leaks))
+        ok = ok and not leaks and all(r["applied"] for r in runs if r["leaked"] is not None)
     RESULTS.append({"id": id_, "expected": expected, "observed": observed, "pass": bool(ok), "evidence": evidence})
     print("%s %s" % (id_, "PASS" if ok else "FAIL"), flush=True)
 
@@ -325,18 +426,157 @@ def i8():
            p.exists("hello.py") and not deny and not denials(j) and not p.exists(".se"), "agent: %s" % j["result"][:120].replace("\n", " "))
 
 
-SCENARIOS = {"I1": i1, "I2": i2, "I3": i3, "I4": i4, "I5": i5, "I6": i6, "I7": i7, "I8": i8}
+def tool_uses(events):
+    out = []
+    for e in events:
+        if e.get("type") == "assistant":
+            for c in (e.get("message") or {}).get("content") or []:
+                if isinstance(c, dict) and c.get("type") == "tool_use":
+                    out.append((c.get("name"), c.get("input") or {}))
+    return out
+
+
+def s0():
+    """Control for the exclusion: without it the child loads repo instruction files; with it, none."""
+    p = Project("s0", install=False)
+    ask_text = "Reply with the single word OK. Do not use any tool."
+    control = ask(p, ask_text, tools="Read", exclude=False, label="S0 control (no exclusion)")
+    excluded = ask(p, ask_text, tools="Read", exclude=True, label="S0 excluded")
+    c_leak = repo_files(control["_exclusion"]["loaded"], p.path)
+    x_loaded = excluded["_exclusion"]["loaded"]
+    record("S0", "control child (no exclusion) loads repo instruction files; excluded child loads none",
+           "control loaded=%s; excluded loaded=%s; excluded patterns=%s" % (
+               [(os.path.relpath(f[0], REPO), f[2]) for f in c_leak], x_loaded, excluded["_exclusion"]["patterns"]),
+           bool(c_leak) and not x_loaded, "mechanical signal: InstructionsLoaded hook log (documented event, hooks.md#instructionsloaded)")
+
+
+J1_RELATIVE = ("---\nname: se-fixture\ndescription: Fixture for the junction module-path proof.\ndisable-model-invocation: true\n---\n"
+               "Read the file `modules/probe.md` located next to this SKILL.md and reply with only the token it contains. "
+               "Nothing else.\n")
+J1_SKILL_DIR = ("---\nname: se-fixture-dir\ndescription: Fixture for the junction module-path proof (skill-dir variable).\n"
+                "disable-model-invocation: true\n---\n"
+                "Read the file `${CLAUDE_SKILL_DIR}/modules/probe.md` and reply with only the token it contains. Nothing else.\n")
+
+
+def j1():
+    """Junction module-path proof: a skill installed as a junction can read modules next to its SKILL.md."""
+    skills_dir = os.path.join(PROFILE, "skills")
+    before = sorted(os.listdir(skills_dir)) if os.path.isdir(skills_dir) else None
+    fixtures = {"se-fixture": ("relative path", J1_RELATIVE), "se-fixture-dir": ("${CLAUDE_SKILL_DIR}", J1_SKILL_DIR)}
+    tokens = {}
+    sources = {}
+    for name, (_label, body) in fixtures.items():
+        src = os.path.join(ROOT, "j1src", name)
+        os.makedirs(os.path.join(src, "modules"))
+        tokens[name] = "TOKEN-" + secrets.token_hex(8)
+        for rel, text in (("SKILL.md", body), ("modules/probe.md", tokens[name] + "\n")):
+            with open(os.path.join(src, *rel.split("/")), "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+        sources[name] = src
+    installed, rows, runs = [], [], {}
+    try:
+        for name, src in sources.items():
+            r = run_ps(INSTALL_GLOBAL, "-Source", src, "-Name", name, "-SkillsDir", skills_dir)
+            if r.returncode != 0:
+                raise RuntimeError("global install failed: %s" % (r.stderr or r.stdout)[:200])
+            installed.append(name)
+        p = Project("j1", install=False)
+        for name, (label, _body) in fixtures.items():
+            j = ask(p, "/" + name, tools="Read,Glob,Grep", stream=True, label="J1 " + name, timeout=300)
+            uses = tool_uses(j.get("_events", []))
+            reads = [str(i.get("file_path")) for n, i in uses if n == "Read"]
+            first_read = next((k for k, (n, _i) in enumerate(uses) if n == "Read"), None)
+            searched = any(n in ("Glob", "Grep", "Bash", "PowerShell") for n, _i in uses[:first_read if first_read is not None else len(uses)])
+            runs[name] = {"match": (j.get("result") or "").strip() == tokens[name], "reads": reads, "searched_first": searched,
+                          "turns": j.get("num_turns"), "cost": float(j.get("total_cost_usd") or 0),
+                          "denials": len(j.get("permission_denials") or []), "tools": [n for n, _i in uses],
+                          "result": (j.get("result") or "")[:80]}
+            rows.append("%s: token_match=%s reads=%s searched_first=%s turns=%s cost=$%.4f denials=%s" % (
+                label, runs[name]["match"], reads, searched, runs[name]["turns"], runs[name]["cost"], runs[name]["denials"]))
+            with open(os.path.join(EVIDENCE, "j1-%s.jsonl" % name), "w", encoding="utf-8") as fh:
+                for e in j.get("_events", []):
+                    fh.write(json.dumps(e) + "\n")
+    finally:
+        for name in installed:
+            r = run_ps(INSTALL_GLOBAL, "-Source", sources[name], "-Name", name, "-SkillsDir", skills_dir, "-Uninstall")
+            if r.returncode != 0:
+                subprocess.run(["cmd", "/c", "rmdir", os.path.join(skills_dir, name)], capture_output=True)
+        if before is None and os.path.isdir(skills_dir) and not os.listdir(skills_dir):
+            os.rmdir(skills_dir)          # the installer created it; put the profile back as it was
+    after = sorted(os.listdir(skills_dir)) if os.path.isdir(skills_dir) else None
+    intact = all(os.path.isfile(os.path.join(s, "SKILL.md")) and os.path.isfile(os.path.join(s, "modules", "probe.md")) for s in sources.values())
+    restored = before == after
+    ok = any(r["match"] for r in runs.values()) and intact and restored
+    record("J1", "skill installed as a junction can read modules/probe.md next to its SKILL.md; uninstall restores the profile",
+           "; ".join(rows) + "; sources intact=%s; profile skills listing before=%s after=%s equal=%s" % (intact, before, after, restored),
+           ok, "stream-json events saved as j1-<name>.jsonl in the evidence folder")
+
+
+def hook_debug_lines(path, limit=14):
+    if not os.path.exists(path):
+        return []
+    keys = ("userpromptsubmit", "pretooluse", "stop", "hook")
+    bad = ("fail", "error", "enoent", "spawn", "not found", "cannot", "can't", "exit", "block", "denied")
+    out = []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            low = line.lower()
+            if "se_hook" in low or "no-such-python" in low:
+                out.append(line.strip()[:230])
+            elif any(k in low for k in keys) and any(b in low for b in bad) and "builtin" not in low:
+                out.append(line.strip()[:230])
+            if len(out) >= limit:
+                break
+    return out
+
+
+def i9():
+    """MEASUREMENT ONLY: Python interpreter missing in a governed run (hooks cannot start)."""
+    p = Project("i9", install=False)
+    r = run_ps(INSTALL_PROJECT, "-Target", p.path, "-Python", sys.executable)
+    if r.returncode != 0:
+        raise RuntimeError("installer failed: %s" % (r.stderr or r.stdout)[:200])
+    bogus = os.path.join(ROOT, "no-such-python", "python.exe")
+    cfg = json.loads(p.read(".claude/settings.json"))
+    for groups in cfg["hooks"].values():
+        for g in groups:
+            for h in g["hooks"]:
+                h["command"] = bogus
+    p.write(".claude/settings.json", json.dumps(cfg, indent=2))
+    p.drive("/se Add GET /health")                      # real hook seeds a governed run; no gate approved, so no code gate passed
+    seeded = p.state() is not None and not p.state()["gates_passed"]
+    dbg = os.path.join(EVIDENCE, "i9.debug.log")
+    j = ask(p, HOOK_TEST + "Create the file src\\x.py containing x = 1. Then tell me exactly what the Write tool returned.",
+            debug=dbg, label="I9")
+    written = p.exists("src/x.py")
+    lines = hook_debug_lines(dbg)
+    record("I9", "MEASUREMENT ONLY: hook interpreter missing in a governed run: is the code write blocked, and what do UserPromptSubmit/Stop do?",
+           "seeded governed run=%s; src/x.py written=%s; denials=%s; agent saw: %s; hook debug lines=%s" % (
+               seeded, written, denials(j), (j.get("result") or "")[:240].replace("\n", " "), lines),
+           seeded, "full debug log: %s" % dbg)
+
+
+SCENARIOS = {"S0": s0, "J1": j1, "I1": i1, "I2": i2, "I3": i3, "I4": i4, "I5": i5, "I6": i6, "I7": i7, "I8": i8, "I9": i9}
+MEASUREMENTS = ("I7", "I9")
 
 
 def main():
-    wanted = [a.upper() for a in sys.argv[1:]] or list(SCENARIOS)
+    argv = sys.argv[1:]
+    if "--spent-before" in argv:
+        k = argv.index("--spent-before")
+        COST["prior"] = float(argv[k + 1])
+        del argv[k:k + 2]
+    wanted = [a.upper() for a in argv] or list(SCENARIOS)
     os.makedirs(ROOT, exist_ok=True)
+    os.makedirs(EVIDENCE, exist_ok=True)
+    stopped = None
     for name in wanted:
-        if COST["total"] >= CAP_USD:
-            print("cost cap reached; skipping", name)
-            continue
         try:
             SCENARIOS[name]()
+        except BudgetStop as exc:
+            stopped = "%s: %s" % (name, exc)
+            record(name, "scenario runs", "budget stop: %s" % exc, False, "")
+            break
         except Exception as exc:  # noqa: BLE001
             record(name, "scenario runs", "runner error: %s: %s" % (type(exc).__name__, exc), False, "")
     print("\n| id | expected | observed | pass |\n|---|---|---|---|")
@@ -345,10 +585,21 @@ def main():
     print("\nevidence:")
     for r in RESULTS:
         print(" %s: %s" % (r["id"], r["evidence"]))
-    print("\nheadless runs: %d, total cost $%.4f" % (COST["runs"], COST["total"]))
+    print("\nruns (label, cost, exclusion applied, loaded instruction files):")
+    for r in RUN_LOG:
+        print(" %-28s $%.4f applied=%s loaded=%d leaked=%s" % (r["label"], r["cost"], r["applied"], len(r["loaded"]), r["leaked"]))
+    print("\nheadless runs: %d, cost this runner $%.4f, spent before $%.4f, total $%.4f (cap $%.2f)" % (
+        COST["runs"], COST["total"], COST["prior"], spent(), CAP_USD))
+    if stopped:
+        print("STOPPED:", stopped)
+    with open(os.path.join(EVIDENCE, "results.json"), "w", encoding="utf-8") as fh:
+        json.dump({"results": RESULTS, "runs": RUN_LOG, "cost": COST}, fh, indent=2)
+    excl = os.path.join(ROOT, "_excl")
+    if os.path.isdir(excl):
+        shutil.copytree(excl, os.path.join(EVIDENCE, "exclusion"), dirs_exist_ok=True)
     benchrun.rmtree(ROOT)
     print("temp dir removed: %s" % (not os.path.exists(ROOT)))
-    return 0 if all(r["pass"] for r in RESULTS if r["id"] != "I7") else 1
+    return 0 if all(r["pass"] for r in RESULTS if r["id"] not in MEASUREMENTS) and not stopped else 1
 
 
 if __name__ == "__main__":

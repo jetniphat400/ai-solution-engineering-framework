@@ -29,7 +29,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 
@@ -49,7 +48,8 @@ SHELL_TOOLS = ("Bash", "PowerShell")
 AGENT_TOOLS = ("Agent", "Task")
 DOC_FILES = ("agents.md", "claude.md", "claude.local.md")
 TTL_SECONDS = 7 * 24 * 3600
-TMP_PREFIX = "se-hook-"
+TMP_SUBDIR = "tmp"
+SE_GITIGNORE_LINE = "tmp/"
 MAX_STOP_BLOCKS = 2
 
 STATUS_TOKENS = ("DONE_VERIFIED", "CONDITIONAL_PASS", "REPLAN_REQUIRED", "REQUIREMENT_AMBIGUOUS",
@@ -70,8 +70,13 @@ def now_iso():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def tmp_dir():
-    return os.environ.get("SE_HOOK_TMPDIR") or tempfile.gettempdir()
+def tmp_dir(project):
+    """Hook-owned scratch files live inside the governed project, never in the system temp directory."""
+    return se_path(project, TMP_SUBDIR)
+
+
+def is_governed(project):
+    return os.path.exists(se_path(project, "state.json"))
 
 
 def sha256(text):
@@ -332,34 +337,49 @@ def git_status(project):
     return [ln for ln in proc.stdout.splitlines() if ln.strip()]
 
 
-def baseline_path(session_id):
-    return os.path.join(tmp_dir(), "%s%s-baseline.json" % (TMP_PREFIX, safe_name(session_id)))
+def baseline_path(project, session_id):
+    return os.path.join(tmp_dir(project), "%s-baseline.json" % safe_name(session_id))
 
 
-def blocks_path(session_id):
-    return os.path.join(tmp_dir(), "%s%s-blocks.txt" % (TMP_PREFIX, safe_name(session_id)))
+def blocks_path(project, session_id):
+    return os.path.join(tmp_dir(project), "%s-blocks.txt" % safe_name(session_id))
+
+
+def ensure_tmp(project):
+    """Create .se/tmp and make sure the hook-owned .se/.gitignore ignores it (the project's own .gitignore is not touched)."""
+    os.makedirs(tmp_dir(project), exist_ok=True)
+    gi = se_path(project, ".gitignore")
+    try:
+        with open(gi, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        lines = None
+    if lines is None or SE_GITIGNORE_LINE not in [ln.strip() for ln in lines]:
+        with open(gi, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(("" if lines is None or not lines else "\n") + SE_GITIGNORE_LINE + "\n")
 
 
 def snapshot_baseline(project, session_id):
+    """Governed projects only: callers check is_governed first, so a project without .se/state.json is never written to."""
     lines = git_status(project)
-    with open(baseline_path(session_id), "w", encoding="utf-8") as fh:
+    ensure_tmp(project)
+    with open(baseline_path(project, session_id), "w", encoding="utf-8") as fh:
         json.dump({"available": lines is not None, "lines": lines or []}, fh)
-    with open(blocks_path(session_id), "w", encoding="utf-8") as fh:
+    with open(blocks_path(project, session_id), "w", encoding="utf-8") as fh:
         fh.write("0")
 
 
-def cleanup_tmp(now=None):
-    """Delete only this hook's own temp files (prefix se-hook-) older than seven days."""
+def cleanup_tmp(project, now=None):
+    """Delete only files directly inside <project>/.se/tmp older than seven days."""
     now = now or time.time()
     removed = []
+    base = tmp_dir(project)
     try:
-        names = os.listdir(tmp_dir())
+        names = os.listdir(base)
     except OSError:
         return removed
     for name in names:
-        if not name.startswith(TMP_PREFIX):
-            continue
-        path = os.path.join(tmp_dir(), name)
+        path = os.path.join(base, name)
         try:
             if os.path.isfile(path) and now - os.path.getmtime(path) > TTL_SECONDS:
                 os.remove(path)
@@ -439,8 +459,9 @@ def handle_user_prompt_submit(data, project):
         out = add_context(context_line(state))
     # bookkeeping for Stop and temp-file hygiene (genuine prompts only)
     try:
-        snapshot_baseline(project, data.get("session_id"))
-        cleanup_tmp()
+        if is_governed(project):      # a project that is not governed is never written to
+            snapshot_baseline(project, data.get("session_id"))
+            cleanup_tmp(project)
     except OSError:
         pass
     return out, note
@@ -690,7 +711,7 @@ def handle_stop(data, project):
         reason_active = "git is unavailable"
     else:
         try:
-            with open(baseline_path(sid), encoding="utf-8") as fh:
+            with open(baseline_path(project, sid), encoding="utf-8") as fh:
                 base = json.load(fh)
         except (OSError, ValueError):
             base = None
@@ -705,18 +726,19 @@ def handle_stop(data, project):
     problems = evidence_problems(data.get("last_assistant_message"))
     if not problems:
         return None, "stop: evidence present"
+    ensure_tmp(project)              # governed run: the counter lives in .se/tmp
     try:
-        with open(blocks_path(sid), encoding="utf-8") as fh:
+        with open(blocks_path(project, sid), encoding="utf-8") as fh:
             count = int((fh.read() or "0").strip() or 0)
     except (OSError, ValueError):
         count = 0
     if count >= MAX_STOP_BLOCKS:
-        with open(blocks_path(sid), "w", encoding="utf-8") as fh:
+        with open(blocks_path(project, sid), "w", encoding="utf-8") as fh:
             fh.write("0")
         return ({"systemMessage": "se_hook: the final message still lacks the terminal status and evidence block after %d "
                                   "reminders; letting this turn end anyway. (%s)" % (MAX_STOP_BLOCKS, "; ".join(problems))},
                 "stop: block cap reached, allowed with warning")
-    with open(blocks_path(sid), "w", encoding="utf-8") as fh:
+    with open(blocks_path(project, sid), "w", encoding="utf-8") as fh:
         fh.write(str(count + 1))
     reason = ("This turn needs a completion report (%s). Problems: %s. End your final message with exactly one line "
               "'Terminal status: <%s>' and these five lines, each with a value: %s." % (
@@ -764,6 +786,11 @@ def main(argv=None, stdin=None):
         data = json.loads(raw)
     except ValueError:
         sys.stderr.write("se_hook: stdin is not JSON\n")
+        # Malformed PreToolUse input in a governed project fails closed. Governance is read from CLAUDE_PROJECT_DIR (Claude
+        # Code exports it to hook processes, hooks.md:480); when it is unset governance cannot be determined, so allow.
+        project = os.environ.get("CLAUDE_PROJECT_DIR")
+        if argv[0] == "pre-tool-use" and project and is_governed(project):
+            sys.stdout.write(json.dumps(deny("se_hook could not parse the PreToolUse input in a governed run. Failing closed.")))
         return 0
     out = run(argv[0], data)
     if out is not None:
