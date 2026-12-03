@@ -53,4 +53,14 @@ Never set `model` on a subagent; the hook sets it.
 - If a hook blocks you, quote the message and stop.
 
 ## Finish
-End with exactly one terminal status from `AGENTS.md` (`DONE_VERIFIED`, `CONDITIONAL_PASS`, `REPLAN_REQUIRED`, `REQUIREMENT_AMBIGUOUS`, `SECURITY_BLOCKED`, `ENVIRONMENT_UNAVAILABLE`, `NEEDS_HUMAN`), then an evidence block with five fields: Command or procedure, Result, Pass or fail, Evidence location, Remaining risk.
+Applies to every final message of a turn in the standard or controlled lane when files outside `docs/` and `.se/` changed that turn, including a turn that stops at a gate (use NEEDS_HUMAN while waiting for approval). The Stop hook blocks the message otherwise. Turns that only change `docs/` or `.se/` need no block.
+
+End the message with these six lines, as plain lines (no table), each field with a non-empty value:
+- `Terminal status: <STATUS>` with exactly one of `DONE_VERIFIED`, `CONDITIONAL_PASS`, `REPLAN_REQUIRED`, `REQUIREMENT_AMBIGUOUS`, `SECURITY_BLOCKED`, `ENVIRONMENT_UNAVAILABLE`, `NEEDS_HUMAN`.
+- `Command or procedure: <value>`
+- `Result: <value>`
+- `Pass or fail: <value>`
+- `Evidence location: <value>`
+- `Remaining risk: <value>`
+
+Do not write any other status token on a line of its own or after "Terminal status" elsewhere in the message.

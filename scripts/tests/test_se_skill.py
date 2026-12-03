@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import importlib.util
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -21,6 +22,25 @@ STAGES = ("intake", "design", "plan", "build", "verify", "ship", "handover", "ma
 STATUSES = ("DONE_VERIFIED", "CONDITIONAL_PASS", "REPLAN_REQUIRED", "REQUIREMENT_AMBIGUOUS", "SECURITY_BLOCKED",
             "ENVIRONMENT_UNAVAILABLE", "NEEDS_HUMAN")
 sys.dont_write_bytecode = True
+
+
+def load_hook():
+    path = os.path.join(REPO, "ai-engineering", "hooks", "se_hook.py")
+    spec = importlib.util.spec_from_file_location("se_hook_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def finish_template():
+    """The six literal lines SKILL.md's Finish section tells the agent to write, with <values> filled in."""
+    block = read(SKILL).split("## Finish", 1)[1]
+    out = []
+    for ln in block.splitlines():
+        m = re.match(r"^- `([^`]+)`", ln)
+        if m:
+            out.append(m.group(1))
+    return out
 
 
 def read(path):
@@ -94,6 +114,50 @@ class SkillTests(unittest.TestCase):
         text = read(os.path.join(MODULES, "ship.md"))
         self.assertIn("/se archive", text)
         self.assertIn("rollback", text.lower())
+
+
+class FinishInstructionTests(unittest.TestCase):
+    """SKILL.md's Finish instruction must satisfy the hook's own Stop evidence check (se_hook.evidence_problems)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.hook = load_hook()
+
+    def sample_reply(self, status="DONE_VERIFIED"):
+        lines = finish_template()
+        self.assertEqual(len(lines), 6, lines)
+        out = []
+        for ln in lines:
+            ln = ln.replace("<STATUS>", status)
+            out.append(re.sub(r"<value>", "see evidence below", ln))
+        return "Work is finished; details follow.\n\n" + "\n".join(out) + "\n"
+
+    def test_template_uses_the_hooks_field_names(self):
+        names = [ln.split(":", 1)[0] for ln in finish_template()]
+        self.assertEqual(names, ["Terminal status"] + list(self.hook.EVIDENCE_FIELDS))
+
+    def test_sample_reply_following_skill_md_has_no_problems(self):
+        for status in self.hook.STATUS_TOKENS:
+            self.assertEqual(self.hook.evidence_problems(self.sample_reply(status)), [], status)
+
+    def test_gate_stop_reply_with_needs_human_has_no_problems(self):
+        reply = "Plan ready.\nTo approve, type exactly: /se approve G2\n\n" + self.sample_reply("NEEDS_HUMAN")
+        self.assertEqual(self.hook.evidence_problems(reply), [])
+
+    def test_prose_reply_without_the_block_is_rejected(self):
+        problems = self.hook.evidence_problems("All done. DONE_VERIFIED. Tests pass and the diff is reviewed.")
+        self.assertTrue(problems)
+
+    def test_two_statuses_or_an_empty_field_are_rejected(self):
+        two = self.sample_reply("DONE_VERIFIED") + "NEEDS_HUMAN\n"
+        self.assertTrue(any("expected exactly 1" in p for p in self.hook.evidence_problems(two)))
+        empty = self.sample_reply().replace("Result: see evidence below", "Result:")
+        self.assertTrue(any("empty" in p for p in self.hook.evidence_problems(empty)))
+
+    def test_finish_section_states_when_it_applies(self):
+        text = read(SKILL).split("## Finish", 1)[1]
+        for phrase in ("standard or controlled", "outside `docs/` and `.se/`", "gate"):
+            self.assertIn(phrase, text)
 
 
 class TemplateTests(unittest.TestCase):
