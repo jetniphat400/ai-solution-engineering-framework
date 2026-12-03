@@ -264,6 +264,151 @@ class ProjectInstallerTests(ScratchCase):
         self.assertEqual(r.returncode, 1)
         self.assertFalse(os.path.exists(os.path.join(self.root, "absent")))
 
+    # ---- -UpdatePython ----
+    SE_ARG = "${CLAUDE_PROJECT_DIR}/.claude/hooks/se_hook.py"
+
+    def read_settings(self):
+        with open(os.path.join(self.claude, "settings.json"), encoding="utf-8") as fh:
+            return fh.read()
+
+    @classmethod
+    def se_entries(cls, cfg):
+        return [h for groups in cfg["hooks"].values() for g in groups for h in g["hooks"]
+                if cls.SE_ARG in (h.get("args") or [])]
+
+    @classmethod
+    def with_se_commands(cls, cfg, command):
+        """Deep copy of cfg with the command of every se hook entry replaced: the only change -UpdatePython may make."""
+        out = json.loads(json.dumps(cfg))
+        for h in cls.se_entries(out):
+            h["command"] = command
+        return out
+
+    def add_custom_hook(self, command):
+        """Add user hooks (a new event and another group on a se event) plus other keys; return the parsed settings."""
+        cfg = json.loads(self.read_settings())
+        custom = {"type": "command", "command": command, "args": ["C:/tools/my_hook.py", "--flag"], "timeout": 5}
+        cfg["hooks"]["PostToolUse"] = [{"matcher": "Write", "hooks": [dict(custom)]}]
+        cfg["hooks"]["Stop"].append({"hooks": [dict(custom)]})
+        cfg["permissions"]["allow"] = ["Read(./docs/**)"]
+        cfg["env"] = {"A": "it's <b> & \"q\""}
+        with open(os.path.join(self.claude, "settings.json"), "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(cfg, fh, indent=2)
+        return cfg
+
+    def test_update_python_changes_only_the_se_interpreter_fields(self):
+        old = self.fake_python(("oldpy",), "(3, 10)")
+        self.assertEqual(self.install(python=old).returncode, 0)
+        before_cfg = self.add_custom_hook(r"C:\tools\custom.exe")
+        before_text = self.read_settings()
+        before_tree = tree(self.target)
+        r = self.install("-UpdatePython", python=sys.executable)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        after_cfg = json.loads(self.read_settings())
+        self.assertEqual(after_cfg, self.with_se_commands(before_cfg, os.path.abspath(sys.executable)))
+        self.assertEqual(len(self.se_entries(after_cfg)), 3)
+        self.assertEqual({h["command"] for h in self.se_entries(after_cfg)}, {os.path.abspath(sys.executable)})
+        self.assertNotEqual(self.read_settings(), before_text)
+        self.assertEqual(tree(self.target), before_tree)
+        self.assertEqual(after_cfg["hooks"]["PostToolUse"], before_cfg["hooks"]["PostToolUse"])
+
+    def test_update_python_text_edit_keeps_every_other_byte(self):
+        old = self.fake_python(("oldpy",), "(3, 10)")
+        self.assertEqual(self.install(python=old).returncode, 0)
+        before_text = self.read_settings()
+        r = self.install("-UpdatePython", python=sys.executable)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        expected = before_text.replace(json.dumps(os.path.abspath(old)), json.dumps(os.path.abspath(sys.executable)))
+        self.assertEqual(self.read_settings(), expected)
+        self.assertIn("text edit", r.stdout)
+
+    def test_update_python_leaves_a_custom_hook_with_the_same_interpreter_unchanged(self):
+        old = self.fake_python(("oldpy",), "(3, 10)")
+        self.assertEqual(self.install(python=old).returncode, 0)
+        before_cfg = self.add_custom_hook(os.path.abspath(old))          # user hook uses the SAME interpreter path
+        r = self.install("-UpdatePython", python=sys.executable)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        after_cfg = json.loads(self.read_settings())
+        self.assertEqual(after_cfg, self.with_se_commands(before_cfg, os.path.abspath(sys.executable)))
+        custom = [h for groups in after_cfg["hooks"].values() for g in groups for h in g["hooks"]
+                  if "C:/tools/my_hook.py" in (h.get("args") or [])]
+        self.assertEqual(len(custom), 2)
+        self.assertEqual({h["command"] for h in custom}, {os.path.abspath(old)})
+        self.assertIn("json rewrite", r.stdout)
+
+    def test_update_python_invalid_interpreter_is_refused_and_changes_nothing(self):
+        self.assertEqual(self.install().returncode, 0)
+        before_tree = tree(self.target)
+        before_text = self.read_settings()
+        cases = {
+            "missing": os.path.join(self.root, "no-such-python.exe"),
+            "too old": self.fake_python(("old",), "(3, 7)"),
+            "not python": self.fake_python(("junk",), "hello"),
+            "windowsapps stub": self.fake_python(("Microsoft", "WindowsApps"), "(3, 12)"),
+        }
+        for label, python in cases.items():
+            with self.subTest(label):
+                r = self.install("-UpdatePython", python=python)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertEqual(self.read_settings(), before_text)
+                self.assertEqual(tree(self.target), before_tree)
+
+    def test_update_python_refuses_a_project_without_an_installed_se_hook(self):
+        other = json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "x.exe", "args": ["other.py"]}]}]}}) + "\n"
+        for label, setup in (("no .claude", None), ("settings without se hook", "{\"hooks\": {}}\n"),
+                             ("other hooks only", other), ("not json", "{oops")):
+            with self.subTest(label):
+                shutil.rmtree(self.claude, ignore_errors=True)
+                if setup is not None:
+                    self.write(os.path.join(self.claude, "settings.json"), setup)
+                before = tree(self.target)
+                before_text = self.read_settings() if setup is not None else None
+                r = self.install("-UpdatePython", python=sys.executable)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertEqual(tree(self.target), before)
+                if setup is not None:
+                    self.assertEqual(self.read_settings(), before_text)
+
+    def test_update_python_when_already_current_changes_nothing(self):
+        self.assertEqual(self.install().returncode, 0)
+        before_text = self.read_settings()
+        r = self.install("-UpdatePython")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("already up to date", r.stdout)
+        self.assertEqual(self.read_settings(), before_text)
+
+    def test_update_python_dry_run_writes_nothing(self):
+        old = self.fake_python(("oldpy",), "(3, 10)")
+        self.assertEqual(self.install(python=old).returncode, 0)
+        before_text = self.read_settings()
+        r = self.install("-UpdatePython", "-DryRun", python=sys.executable)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("dry run", r.stdout)
+        self.assertEqual(self.read_settings(), before_text)
+
+    # ---- rollback ----
+    def test_failed_install_removes_only_the_directories_it_created(self):
+        # .claude exists before the run; .claude\agents is a regular file, so creating the agents directory fails after
+        # the installer has already created .claude\hooks. Rollback must remove hooks (installer-created, now empty)
+        # and keep .claude (pre-existing) and the blocking file. The "installer created .claude itself" case is not tested.
+        self.write(os.path.join(self.claude, "agents"), "not a directory\n")
+        before = tree(self.target)
+        r = self.install()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("removed", r.stderr)
+        self.assertEqual(tree(self.target), before)
+        self.assertTrue(os.path.isdir(self.claude))
+        self.assertFalse(os.path.exists(os.path.join(self.claude, "hooks")))
+        with open(os.path.join(self.claude, "agents"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "not a directory\n")
+
+    def test_failed_install_keeps_a_pre_existing_empty_directory(self):
+        pre = self.mkdir("proj", ".claude", "hooks")                    # empty, existed before the run
+        self.write(os.path.join(self.claude, "agents"), "x\n")
+        r = self.install()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertTrue(os.path.isdir(pre))
+
     def test_python_discovered_from_path_when_not_given(self):
         r = ps(PROJECT, "-Target", self.target, "-DryRun")
         self.assertEqual(r.returncode, 0, r.stderr)

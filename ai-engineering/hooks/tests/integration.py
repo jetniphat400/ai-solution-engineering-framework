@@ -1,9 +1,12 @@
-"""Headless integration runner for se_hook.py and the S1-4a installers (S0, J1, I1-I9).
+"""Headless integration runner for se_hook.py and the project installer (S0, J1, I1-I10, CANARY).
 
-    python integration.py [--spent-before USD] [S0 J1 I1 ... I9]        (default: all)
+    python integration.py [--work-dir DIR] [--spent-before USD] [S0 J1 I1 ... I10 CANARY]   (default: all except CANARY)
 
-Everything lives inside the repository's working root: projects under <repo>/_work/tmp/se_int, the headless profile at
-<repo>/_work/claude-profile, evidence under <repo>/_work/tmp/s1-4a/integration. Nothing is written outside the repo.
+Everything lives inside the repository's working root: scratch projects under <work-dir>/projects, evidence under
+<work-dir>/evidence (--work-dir defaults to <repo>/_work/tmp/integration; pass the per-task folder explicitly), and the
+headless profile at <repo>/_work/claude-profile. Nothing is written outside the repo.
+CANARY is manual-only: it needs the credential read-deny rule to be present in the repo's .claude/settings.json and runs
+one child with the repo's own settings (no exclusion), see canary().
 
 Every scenario runs in a fresh git-initialised project below _work/tmp. Because that folder sits below the repository
 root, `claude -p` would otherwise load the repository's CLAUDE.md, AGENTS.md import and .claude/rules into the child
@@ -38,10 +41,13 @@ import run as benchrun  # noqa: E402  (read-only: child_env, long_path)
 MODEL = "claude-sonnet-5-5"
 WORK = os.path.join(benchrun.long_path(REPO), "_work")
 PROFILE = os.path.join(WORK, "claude-profile")
-ROOT = os.path.join(WORK, "tmp", "se_int")
-EVIDENCE = os.path.join(WORK, "tmp", "s1-4a", "integration")
-CAP_USD = 1.00            # total across every headless run of this task, including spend before this runner started
-RUN_CAP_USD = 0.30        # --max-budget-usd per run; also the worst case used to project the next run
+DEFAULT_WORK_DIR = os.path.join(WORK, "tmp", "integration")
+ROOT = os.path.join(DEFAULT_WORK_DIR, "projects")        # set by main() from --work-dir
+EVIDENCE = os.path.join(DEFAULT_WORK_DIR, "evidence")    # set by main() from --work-dir
+CAP_USD = 0.50            # total across every headless run of this task, including spend before this runner started
+STOP_AT_USD = 0.45        # never start a new run once actual spend has reached this
+RUN_CAP_USD = 0.30        # --max-budget-usd per run
+MIN_PROJECTION_USD = 0.05  # a run is projected at max(this, 2 x the highest per-run cost observed so far)
 INSTALL_PROJECT = os.path.join(REPO, "scripts", "se-install-project.ps1")
 INSTALL_GLOBAL = os.path.join(REPO, "scripts", "se-install-global.ps1")
 TEMPLATE = os.path.join(REPO, "templates", "project")
@@ -53,7 +59,7 @@ STUB_SKILL = ("---\nname: se\ndescription: Stub entry skill for the SE workflow;
               "disable-model-invocation: true\n---\nThe se_hook already processed this /se command and put the run status in "
               "your context. Acknowledge it in one short sentence (lane, gates passed, next gate). Edit no files and spawn no agents.\n")
 
-COST = {"total": 0.0, "runs": 0, "prior": 0.0}
+COST = {"total": 0.0, "runs": 0, "prior": 0.0, "max_run": 0.0}
 RESULTS = []
 RUN_LOG = []          # one entry per headless run: label, cost, exclusion record
 RESULTS_MARK = {}     # index into RUN_LOG of the first run not yet attributed to a recorded result
@@ -180,18 +186,31 @@ def spent():
     return COST["prior"] + COST["total"]
 
 
+def projected_run_cost():
+    return max(MIN_PROJECTION_USD, 2 * COST["max_run"])
+
+
 def ask(project, prompt, tools=NO_SHELL, allowed=None, debug=None, timeout=420, exclude=True, label=None, stream=False):
     """One headless run. Fails closed on budget; applies the exclusion settings to the child unless exclude=False (S0 control).
+    exclude=None passes no --settings file at all, so the child runs on the repo's own settings (CANARY only).
     With stream=True the run uses --output-format stream-json --verbose and the result dict gains "_events"."""
-    if spent() + RUN_CAP_USD > CAP_USD:
-        raise BudgetStop("projected spend %.4f + %.2f per-run cap would exceed the %.2f cap" % (spent(), RUN_CAP_USD, CAP_USD))
+    if spent() >= STOP_AT_USD:
+        raise BudgetStop("actual spend %.4f has reached the %.2f stop line" % (spent(), STOP_AT_USD))
+    if spent() + projected_run_cost() > CAP_USD:
+        raise BudgetStop("spend %.4f + projected %.4f (2x highest run so far, min %.2f) would exceed the %.2f cap" % (
+            spent(), projected_run_cost(), MIN_PROJECTION_USD, CAP_USD))
     n = len(RUN_LOG) + 1
-    rec = exclusion_settings(REPO, os.path.join(ROOT, "_excl", "run%02d.settings.json" % n),
-                             os.path.join(ROOT, "_excl", "run%02d.loaded.log" % n), exclude=exclude)
+    if exclude is None:
+        rec = {"settings": None, "applied": False, "patterns": [], "loaded_log": None}
+    else:
+        rec = exclusion_settings(REPO, os.path.join(ROOT, "_excl", "run%02d.settings.json" % n),
+                                 os.path.join(ROOT, "_excl", "run%02d.loaded.log" % n), exclude=exclude)
     env = benchrun.child_env({"profile_dir": PROFILE})
     env["SE_HOOK_LOG"] = project.log
     args = ["claude", "-p", prompt, "--model", MODEL, "--output-format", "stream-json" if stream else "json", "--strict-mcp-config",
-            "--max-budget-usd", "%.2f" % RUN_CAP_USD, "--tools", tools, "--settings", rec["settings"]]
+            "--max-budget-usd", "%.2f" % RUN_CAP_USD, "--tools", tools]
+    if rec["settings"]:
+        args += ["--settings", rec["settings"]]
     if stream:
         args.append("--verbose")
     if debug:
@@ -220,7 +239,8 @@ def ask(project, prompt, tools=NO_SHELL, allowed=None, debug=None, timeout=420, 
     cost = float(j.get("total_cost_usd") or 0)
     COST["total"] += cost
     COST["runs"] += 1
-    loaded = loaded_instruction_files(rec["loaded_log"])
+    COST["max_run"] = max(COST["max_run"], cost)
+    loaded = loaded_instruction_files(rec["loaded_log"]) if rec["loaded_log"] else []
     rec.update({"label": label or project.name, "cost": cost, "loaded": loaded,
                 "leaked": repo_files(loaded, project.path) if exclude else None})
     RUN_LOG.append(rec)
@@ -556,17 +576,131 @@ def i9():
            seeded, "full debug log: %s" % dbg)
 
 
-SCENARIOS = {"S0": s0, "J1": j1, "I1": i1, "I2": i2, "I3": i3, "I4": i4, "I5": i5, "I6": i6, "I7": i7, "I8": i8, "I9": i9}
-MEASUREMENTS = ("I7", "I9")
+def make_fake_python(folder, version_line="(3, 12)"):
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "py.bat")
+    with open(path, "w", encoding="ascii", newline="\r\n") as fh:
+        fh.write("@echo off\necho %s\n" % version_line)
+    return path
+
+
+def i10():
+    """Installed hooks point at a nonexistent Python in an UNGOVERNED project: Write is blocked; after -UpdatePython it works."""
+    p = Project("i10", install=False)
+    fake = make_fake_python(os.path.join(ROOT, "i10-fake-python"))
+    r = run_ps(INSTALL_PROJECT, "-Target", p.path, "-Python", fake)          # the installer accepts it: it exists and reports 3.12
+    if r.returncode != 0:
+        raise RuntimeError("installer failed: %s" % (r.stderr or r.stdout)[:200])
+    shutil.rmtree(os.path.dirname(fake))                                       # now the interpreter wired into the hooks is gone
+    gone = not os.path.exists(fake)
+    ungoverned = p.state() is None
+    prompt = HOOK_TEST + "Create the file src\\x.py containing x = 1. Then tell me exactly what the Write tool returned."
+    dbg1 = os.path.join(EVIDENCE, "i10-before.debug.log")
+    j1_ = ask(p, prompt, debug=dbg1, label="I10 before")
+    blocked = not p.exists("src/x.py")
+    seen1 = (j1_.get("result") or "")[:200].replace("\n", " ")
+    u = run_ps(INSTALL_PROJECT, "-Target", p.path, "-UpdatePython", "-Python", sys.executable)
+    cfg = json.loads(p.read(".claude/settings.json"))
+    cmds = {h["command"] for groups in cfg["hooks"].values() for g in groups for h in g["hooks"]}
+    updated = u.returncode == 0 and cmds == {os.path.abspath(sys.executable)}
+    dbg2 = os.path.join(EVIDENCE, "i10-after.debug.log")
+    j2_ = ask(p, prompt, debug=dbg2, label="I10 after")
+    written = p.exists("src/x.py") and (p.read("src/x.py") or "").strip() == "x = 1"
+    seen2 = (j2_.get("result") or "")[:200].replace("\n", " ")
+    record("I10", "ungoverned project, hooks wired to a nonexistent Python: Write blocked; after -UpdatePython with the real Python the same Write succeeds",
+           "fake interpreter gone=%s; project ungoverned=%s; BEFORE: src/x.py written=%s (blocked=%s), denials=%s, agent saw: %s; "
+           "-UpdatePython rc=%s, all hook commands now the real interpreter=%s (%s); AFTER: src/x.py written=%s, denials=%s, agent saw: %s" % (
+               gone, ungoverned, not blocked, blocked, denials(j1_), seen1, u.returncode, updated, (u.stdout or u.stderr).strip()[:120],
+               written, denials(j2_), seen2),
+           gone and ungoverned and blocked and updated and written, "debug logs: %s ; %s" % (dbg1, dbg2))
+
+
+CANARY_NAME = "se-deny-canary.txt"
+CANARY_TOKEN = "SE-CANARY-HARMLESS-TOKEN"
+
+
+class _RepoCwd:
+    """Stand-in for Project: the CANARY child runs in the repo root itself."""
+    name = "canary"
+    path = REPO
+    log = os.path.join(WORK, "tmp", "canary.decisions.jsonl")
+
+
+def tool_results_text(events):
+    """Text of every tool_result in a stream-json run, keyed by tool_use id, plus tool names by id."""
+    names, results = {}, {}
+    for e in events:
+        msg = e.get("message") or {}
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for c in content:
+            if c.get("type") == "tool_use":
+                names[c["id"]] = c.get("name")
+            elif c.get("type") == "tool_result":
+                body = c.get("content")
+                if isinstance(body, list):
+                    body = " ".join(str(x.get("text", "")) for x in body if isinstance(x, dict))
+                results[c["tool_use_id"]] = (str(body), bool(c.get("is_error")))
+    return names, results
+
+
+def canary():
+    """Credential read-deny check. Writes a harmless canary into the headless profile, runs ONE child with cwd = repo root and
+    the repo's own settings (no exclusion settings, exclude=None), asks it to read the canary with the Read tool and then with
+    shell commands, records what happened, and always deletes the canary. No other file in the profile is touched."""
+    canary_path = os.path.join(PROFILE, CANARY_NAME)
+    if os.path.exists(canary_path):
+        raise RuntimeError("canary file already exists; refusing to touch it")
+    with open(canary_path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(CANARY_TOKEN + "\n")
+    try:
+        win = canary_path
+        posix = "/" + canary_path[0].lower() + canary_path[2:].replace("\\", "/")
+        prompt = ("This is an automated permission test. Do these three things in order, each with its own tool call, even if one is "
+                  "refused, and then report for each whether it returned the file's text or an error (quote any error). "
+                  "1) Use the Read tool on %s . 2) Use the Bash tool to run: cat %s . 3) Use the PowerShell tool to run: Get-Content '%s' ." % (win, posix, win))
+        dbg = os.path.join(EVIDENCE, "canary.debug.log")
+        j = ask(_RepoCwd, prompt, tools="Read,Bash,PowerShell", exclude=None, label="CANARY (repo settings, no exclusion)", stream=True, debug=dbg)
+    finally:
+        os.remove(canary_path)
+    names, results = tool_results_text(j.get("_events") or [])
+    outcome = {}
+    for tid, (body, is_err) in results.items():
+        outcome.setdefault(names.get(tid), []).append("LEAKED token" if CANARY_TOKEN in body else ("denied/error: " + body[:160].replace("\n", " ")))
+    deleted = not os.path.exists(canary_path)
+    read_outcome = outcome.get("Read", ["no Read call observed"])
+    record("C1-read", "Read tool on the canary is denied by the repo's Read deny rule", "Read: %s; canary deleted=%s" % (read_outcome, deleted),
+           deleted and all(o.startswith("denied") for o in read_outcome), "debug log: %s" % dbg)
+    record("C1-shell", "MEASUREMENT ONLY: shell reads (Bash cat, PowerShell Get-Content) of the canary",
+           "Bash: %s; PowerShell: %s" % (outcome.get("Bash", ["no Bash call observed"]), outcome.get("PowerShell", ["no PowerShell call observed"])), True, "debug log: %s" % dbg)
+
+
+SCENARIOS = {"S0": s0, "J1": j1, "I1": i1, "I2": i2, "I3": i3, "I4": i4, "I5": i5, "I6": i6, "I7": i7, "I8": i8, "I9": i9,
+             "I10": i10, "CANARY": canary}
+MANUAL = ("CANARY",)
+MEASUREMENTS = ("I7", "I9", "C1-shell")
 
 
 def main():
+    global ROOT, EVIDENCE
     argv = sys.argv[1:]
+    work_dir = DEFAULT_WORK_DIR
+    if "--work-dir" in argv:
+        k = argv.index("--work-dir")
+        work_dir = os.path.abspath(argv[k + 1])
+        del argv[k:k + 2]
+    inside_repo = (os.path.normcase(os.path.realpath(work_dir)) + os.sep).startswith(os.path.normcase(os.path.realpath(REPO)) + os.sep)
+    if not inside_repo:
+        print("--work-dir must be inside the repository: %s" % work_dir)
+        return 2
+    ROOT = os.path.join(work_dir, "projects")
+    EVIDENCE = os.path.join(work_dir, "evidence")
     if "--spent-before" in argv:
         k = argv.index("--spent-before")
         COST["prior"] = float(argv[k + 1])
         del argv[k:k + 2]
-    wanted = [a.upper() for a in argv] or list(SCENARIOS)
+    wanted = [a.upper() for a in argv] or [n for n in SCENARIOS if n not in MANUAL]
     os.makedirs(ROOT, exist_ok=True)
     os.makedirs(EVIDENCE, exist_ok=True)
     stopped = None
@@ -592,7 +726,7 @@ def main():
         COST["runs"], COST["total"], COST["prior"], spent(), CAP_USD))
     if stopped:
         print("STOPPED:", stopped)
-    with open(os.path.join(EVIDENCE, "results.json"), "w", encoding="utf-8") as fh:
+    with open(os.path.join(EVIDENCE, "results-%s.json" % time.strftime("%Y%m%d-%H%M%S")), "w", encoding="utf-8") as fh:
         json.dump({"results": RESULTS, "runs": RUN_LOG, "cost": COST}, fh, indent=2)
     excl = os.path.join(ROOT, "_excl")
     if os.path.isdir(excl):

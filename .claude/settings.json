@@ -6,7 +6,8 @@
       "Read(./secrets/**)",
       "Read(./**/*credential*)",
       "Read(./**/*.pem)",
-      "Read(./**/*.key)"
+      "Read(./**/*.key)",
+      "Read(/_work/claude-profile/**)"
     ]
   },
   "hooks": {
