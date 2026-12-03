@@ -210,5 +210,31 @@ class TemplateTests(unittest.TestCase):
         self.assertIn("templates/** text eol=lf", text)
 
 
+class ConsistencyTests(unittest.TestCase):
+    def test_standard_nothing_deployed_path_agrees(self):
+        skill = read(SKILL)
+        ship = read(os.path.join(MODULES, "ship.md"))
+        s_line = next(l for l in skill.splitlines() if l.startswith("Fast lane stops at G0"))
+        h_line = next(l for l in ship.splitlines() if l.startswith("- Standard lane, nothing deployed"))
+        for line in (s_line, h_line):
+            self.assertIn("/se archive", line)
+            self.assertNotIn("/se approve G4", line)
+        self.assertIn("skip the G4 approve line", s_line)
+        self.assertIn("Do not ask them to approve G4", h_line)
+        self.assertIn("controlled", s_line.lower())
+
+    def test_build_out_of_plan_change_stops_with_needs_human(self):
+        build = read(os.path.join(MODULES, "build.md"))
+        self.assertNotIn("next gate", build)
+        line = next(l for l in build.splitlines() if "out-of-plan" in l)
+        self.assertIn("NEEDS_HUMAN", line)
+        self.assertIn("Open questions", line)
+
+    def test_size_limits_still_hold(self):
+        self.assertLessEqual(len(read(SKILL).splitlines()), 80)
+        for stage in STAGES:
+            self.assertLessEqual(len(read(os.path.join(MODULES, stage + ".md")).splitlines()), 40)
+
+
 if __name__ == "__main__":
     unittest.main()

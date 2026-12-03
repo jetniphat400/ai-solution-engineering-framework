@@ -28,7 +28,7 @@ disable-model-invocation: true
 | ship | none | G4 | G4 |
 | handover | none | `/se archive` | G5 |
 
-Fast lane stops at G0. In the standard lane G4 is a lane gate even when nothing is deployed (see ship module).
+Fast lane stops at G0. G4 is a lane gate. In the controlled lane it is approved even when nothing is deployed (with a "nothing deployed" summary). In the standard lane, if nothing is deployed, skip the G4 approve line, run handover, then `/se archive` (see ship module).
 
 ## G0 contract
 - Restate the request in 1 to 3 lines.
