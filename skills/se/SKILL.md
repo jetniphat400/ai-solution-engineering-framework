@@ -1,0 +1,56 @@
+---
+name: se
+description: "Gated engineering workflow. Use /se <request> for new work, /se maintain <request> for changes to existing code. Hooks enforce approval gates G0-G5 before code edits."
+disable-model-invocation: true
+---
+
+# /se
+
+## Commands
+- `/se <request>`: start a run. `/se maintain <request>`: start a run on existing code.
+- `/se`: show the current run state. `/se archive`: close the run.
+- `/se approve G<n>`: approve a gate. G0 also carries the lane: `/se approve G0 <fast|standard|controlled>`.
+
+## Every turn
+1. Read `.se/state.json` (read only; never write it).
+2. Read only the current stage module: `${CLAUDE_SKILL_DIR}/modules/<stage>.md`.
+3. Write outputs under `docs/` and update `docs/STATE.md`.
+4. At a gate: summarize in 10 lines or fewer, print `To approve, type exactly: /se approve G<n>`, and stop.
+5. After the hook confirms an approval, continue to the next stage without further prompts.
+
+## Stages and gates
+| Stage | fast | standard | controlled |
+|---|---|---|---|
+| intake (after maintain, for /se maintain) | G0 | G0, then G1 | G0, then G1 |
+| design | none | G2 with the plan | G2 |
+| plan | none | G2 | G3 |
+| build, verify | none | no gate | no gate |
+| ship | none | G4 | G4 |
+| handover | none | `/se archive` | G5 |
+
+Fast lane stops at G0. In the standard lane G4 is a lane gate even when nothing is deployed (see ship module).
+
+## G0 contract
+- Restate the request in 1 to 3 lines.
+- Propose a lane with confidence (high, medium or low) and the reason.
+- List assumptions, each labelled verified, inferred or unknown.
+- Ask only questions whose answer changes the result. Check first: authorization, personal data, money, deletion or irreversible actions, external systems, unclear acceptance.
+- At most 5 questions per round, each with a recommended answer; otherwise write "No blocking questions".
+- End with `To approve, type exactly: /se approve G0 <proposed lane>`, using the lane you proposed.
+- Later gates carry no lane: `/se approve G<n>`.
+
+## Modules
+`intake`, `design`, `plan`, `build`, `verify`, `ship`, `handover`, `maintain`. Load one at a time.
+
+## Subagents
+Never set `model` on a subagent; the hook sets it.
+
+## Never
+- Never touch `.se/`, `.claude/settings*.json`, `.claude/hooks/` or `.claude/se-models.json`.
+- Never claim a gate is approved unless the hook says so.
+- Never guess business, permission or data rules; ask.
+- Never change the lane silently.
+- If a hook blocks you, quote the message and stop.
+
+## Finish
+End with exactly one terminal status from `AGENTS.md` (`DONE_VERIFIED`, `CONDITIONAL_PASS`, `REPLAN_REQUIRED`, `REQUIREMENT_AMBIGUOUS`, `SECURITY_BLOCKED`, `ENVIRONMENT_UNAVAILABLE`, `NEEDS_HUMAN`), then an evidence block with five fields: Command or procedure, Result, Pass or fail, Evidence location, Remaining risk.

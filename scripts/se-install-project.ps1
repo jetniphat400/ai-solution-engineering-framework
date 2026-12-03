@@ -3,7 +3,8 @@
   Installs the SE hook files into a target project's .claude folder.
 .DESCRIPTION
   Copies se_hook.py, settings.json (from settings.template.json with {{PYTHON}} resolved), the independent-reviewer
-  agent, se-models.json and a se-version stamp. All destinations are checked first: if any exists, the conflicts are
+  agent, se-models.json and a se-version stamp, plus the project AGENTS.md, CLAUDE.md and docs\STATE.md, SPEC.md and
+  PLAN.md templates. All destinations are checked first: if any exists, the conflicts are
   listed and nothing is changed. Does not create .se\ and does not edit the target's .gitignore.
   -Python: interpreter to wire into the hooks (default: the first real `python` on PATH; the WindowsApps stub is rejected;
   version must be 3.8 or newer). -DryRun validates everything and writes nothing.
@@ -34,6 +35,11 @@ $Src = @{
     Agent    = Join-Path $Repo 'templates\project\.claude\agents\independent-reviewer.md'
     Models   = Join-Path $Repo 'templates\project\.claude\se-models.json'
     Version  = Join-Path $Repo 'VERSION'
+    Agents   = Join-Path $Repo 'templates\project\AGENTS.md'
+    ClaudeMd = Join-Path $Repo 'templates\project\CLAUDE.md'
+    State    = Join-Path $Repo 'templates\project\docs\STATE.md'
+    Spec     = Join-Path $Repo 'templates\project\docs\SPEC.md'
+    Plan     = Join-Path $Repo 'templates\project\docs\PLAN.md'
 }
 if (-not $UpdatePython) {
     foreach ($k in $Src.Keys) {
@@ -128,6 +134,11 @@ $Dest = [ordered]@{
     Agent    = Join-Path $ClaudeDir 'agents\independent-reviewer.md'
     Models   = Join-Path $ClaudeDir 'se-models.json'
     Version  = Join-Path $ClaudeDir 'se-version'
+    Agents   = Join-Path $Target 'AGENTS.md'
+    ClaudeMd = Join-Path $Target 'CLAUDE.md'
+    State    = Join-Path $Target 'docs\STATE.md'
+    Spec     = Join-Path $Target 'docs\SPEC.md'
+    Plan     = Join-Path $Target 'docs\PLAN.md'
 }
 $conflicts = @($Dest.Values | Where-Object { Get-Item -LiteralPath $_ -Force -ErrorAction SilentlyContinue })
 if ($conflicts.Count -gt 0) {
@@ -167,7 +178,7 @@ function Rollback {
     }
 }
 try {
-    foreach ($d in @((Split-Path -Parent $Dest.Hook), (Split-Path -Parent $Dest.Agent))) {
+    foreach ($d in @((Split-Path -Parent $Dest.Hook), (Split-Path -Parent $Dest.Agent), (Split-Path -Parent $Dest.State))) {
         $missing = @()
         $cur = $d
         while ($cur -and -not (Test-Path -LiteralPath $cur)) { $missing = @($cur) + $missing; $cur = Split-Path -Parent $cur }
@@ -179,6 +190,9 @@ try {
     Copy-Item -LiteralPath $Src.Agent -Destination $Dest.Agent;  [void]$created.Add($Dest.Agent)
     Copy-Item -LiteralPath $Src.Models -Destination $Dest.Models; [void]$created.Add($Dest.Models)
     [System.IO.File]::WriteAllText($Dest.Version, $stamp, $noBom); [void]$created.Add($Dest.Version)
+    foreach ($k in 'Agents', 'ClaudeMd', 'State', 'Spec', 'Plan') {
+        [void]$created.Add($Dest[$k]); Copy-Item -LiteralPath $Src[$k] -Destination $Dest[$k]
+    }
 
     $written = Get-Content -LiteralPath $Dest.Settings -Raw | ConvertFrom-Json
     $wired = @($written.hooks.PSObject.Properties | ForEach-Object { $_.Value } | ForEach-Object { $_.hooks } | ForEach-Object { $_.command })

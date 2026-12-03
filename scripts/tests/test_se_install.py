@@ -217,6 +217,59 @@ class ProjectInstallerTests(ScratchCase):
         with open(os.path.join(self.target, ".gitignore"), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "build/\n")
 
+    def test_copies_project_doc_templates_byte_for_byte(self):
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tpl = os.path.join(REPO, "templates", "project")
+        for rel in ("AGENTS.md", "CLAUDE.md", "docs/STATE.md", "docs/SPEC.md", "docs/PLAN.md"):
+            with open(os.path.join(tpl, *rel.split("/")), "rb") as a, \
+                    open(os.path.join(self.target, *rel.split("/")), "rb") as b:
+                self.assertEqual(a.read(), b.read(), rel)
+        with open(os.path.join(self.claude, "settings.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["model"], "sonnet")
+
+    def test_existing_doc_file_is_a_conflict_and_nothing_is_written(self):
+        self.write(os.path.join(self.target, "AGENTS.md"), "mine\n")
+        self.write(os.path.join(self.target, "docs", "SPEC.md"), "mine\n")
+        before = tree(self.target)
+        r = self.install()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("AGENTS.md", r.stderr)
+        self.assertIn("SPEC.md", r.stderr)
+        self.assertEqual(tree(self.target), before)
+        self.assertFalse(os.path.exists(self.claude))
+        with open(os.path.join(self.target, "AGENTS.md"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "mine\n")
+
+    def test_existing_docs_directory_is_kept_and_missing_files_are_added(self):
+        self.mkdir("proj", "docs")
+        self.write(os.path.join(self.target, "docs", "notes.md"), "keep\n")
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for name in ("STATE.md", "SPEC.md", "PLAN.md"):
+            self.assertTrue(os.path.isfile(os.path.join(self.target, "docs", name)), name)
+        with open(os.path.join(self.target, "docs", "notes.md"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "keep\n")
+
+    def test_docs_path_blocked_by_a_file_rolls_back_directories_created_earlier_in_the_run(self):
+        # docs is a regular file, so creating the docs directory fails after the installer created .claude\hooks and
+        # .claudegents. Rollback must remove both, leave the blocking file untouched and write no template file.
+        self.write(os.path.join(self.target, "docs"), "not a directory\n")
+        before = tree(self.target)
+        r = self.install()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("removed", r.stderr)
+        self.assertEqual(tree(self.target), before)
+        with open(os.path.join(self.target, "docs"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "not a directory\n")
+
+    def test_dry_run_lists_doc_templates_and_writes_nothing(self):
+        r = self.install("-DryRun")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for name in ("AGENTS.md", "CLAUDE.md", "STATE.md", "SPEC.md", "PLAN.md"):
+            self.assertIn(name, r.stdout)
+        self.assertEqual(tree(self.target), [])
+
     def test_python_path_with_backslashes_and_spaces_stays_valid_json(self):
         fake = self.fake_python(("py dir", "a b"), "(3, 12)")
         r = self.install(python=fake)
