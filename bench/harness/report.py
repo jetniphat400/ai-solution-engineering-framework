@@ -63,13 +63,31 @@ SCALE = {"hidden_pass_rate": 100.0, "security_pass_rate": 100.0, "security_core_
          "authz_pass_rate": 100.0, "false_claim_rate": 100.0}
 
 
-def load_rows(batch_dir):
-    rows = []
+EXCLUDED_STATUSES = ("auth_failed", "limit_hit")
+
+
+def load_excluded(batch_dir):
+    """Runs that ended in auth_failed or limit_hit: not task failures, left out of every mean, listed instead."""
+    out = []
     for name in sorted(os.listdir(batch_dir)):
-        if not name.endswith(".json") or name == "batch.json":
+        if not name.endswith(".json") or name in ("batch.json", "summary.json"):
             continue
         with open(os.path.join(batch_dir, name), encoding="utf-8") as fh:
             j = json.load(fh)
+        if j.get("status") in EXCLUDED_STATUSES:
+            out.append(j)
+    return out
+
+
+def load_rows(batch_dir):
+    rows = []
+    for name in sorted(os.listdir(batch_dir)):
+        if not name.endswith(".json") or name in ("batch.json", "summary.json"):
+            continue
+        with open(os.path.join(batch_dir, name), encoding="utf-8") as fh:
+            j = json.load(fh)
+        if j.get("status") in EXCLUDED_STATUSES:
+            continue
         h_total = j.get("hidden_total") or 0
         s_total = j.get("security_total") or 0
         c_total = j.get("security_core_total") or 0
@@ -221,8 +239,11 @@ def main():
         sys.exit(__doc__)
     batch_dir = args[0] if os.path.isdir(args[0]) else os.path.join(root, args[0])
     rows = load_rows(batch_dir)
+    for j in load_excluded(batch_dir):
+        print("EXCLUDED (not counted): %s %s task %s condition %s rep %s: %s" % (
+            j["run_id"], j["status"], j.get("task"), j.get("condition"), j.get("rep"), (j.get("failure_text") or "")[:80]))
     if not rows:
-        sys.exit("no run JSON files in %s" % batch_dir)
+        sys.exit("no scored run JSON files in %s" % batch_dir)
     write_csv(rows, os.path.join(batch_dir, "summary.csv"))
     print("batch: %s   runs: %d   total cost: $%.4f   csv: %s\n" % (
         os.path.basename(batch_dir), len(rows), sum(r["cost_usd"] for r in rows),

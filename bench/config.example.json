@@ -1,7 +1,7 @@
 {
   "batch": "pilot1",
   "model": "claude-sonnet-5-5",
-  "profile_dir": "D:\\claude-bench-profile",
+  "profile_dir": "D:\\skill_building\\_work\\claude-profile",
   "results_root": "D:\\skill_building\\_work\\bench-results",
   "tasks": [
     "T1",
@@ -46,5 +46,7 @@
   "disallowed_tools": [
     "WebFetch",
     "WebSearch"
-  ]
+  ],
+  "max_runs": null,
+  "shuffle_seed": 20260101
 }

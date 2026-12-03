@@ -2,9 +2,12 @@
 
     python run.py <config.json>
 
-Per run: fresh workspace under %TEMP%\\bench\\<run_id> -> starter + condition files ->
-git baseline -> `claude -p` (CLAUDE_CONFIG_DIR set on the child only) -> optional
+Per run: fresh workspace under <repo>\\_work\\tmp\\bench\\<run_id> -> starter + condition files ->
+git baseline -> `claude -p` (CLAUDE_CONFIG_DIR set on the child only; --settings excludes the repo's own
+CLAUDE.md / AGENTS.md / .claude/rules and logs every instruction file the child loads) -> optional
 T3 follow-up -> hidden tests -> JSON + patch saved -> workspace deleted.
+Auth errors (status auth_failed) and usage-limit messages (status limit_hit) stop the batch and are not task failures.
+Config key max_runs stops after N runs in one invocation; re-running the same config continues.
 Standard library only. Results go to <results_root>/<batch>/.
 """
 import datetime
@@ -14,12 +17,12 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import score  # noqa: E402
+import exclusion  # noqa: E402
 
 BENCH = os.path.dirname(HERE)
 REPO = os.path.dirname(BENCH)
@@ -30,7 +33,8 @@ DEFAULTS = {
     "batch": "batch",
     "model": "claude-sonnet-5-5",
     "claude_cmd": "claude",
-    "profile_dir": r"D:\claude-bench-profile",
+    "profile_dir": os.path.join(REPO, "_work", "claude-profile"),
+    "max_runs": None,
     "results_root": os.path.join(REPO, "_work", "bench-results"),
     "tasks": ["T0"],
     "conditions": ["none"],
@@ -79,7 +83,8 @@ def long_path(path):
 
 
 def bench_tmp():
-    return os.path.join(long_path(tempfile.gettempdir()), "bench")
+    """Workspace root: <repo>\\_work\\tmp\\bench, derived from this file's location (long path form)."""
+    return os.path.join(long_path(REPO), "_work", "tmp", "bench")
 
 
 def rmtree(path):
@@ -131,7 +136,7 @@ def make_workspace(task_id, condition, run_id):
     return ws, git(ws, "rev-parse", "HEAD")
 
 
-def claude_args(cfg, extra=None, debug_file=None):
+def claude_args(cfg, extra=None, debug_file=None, settings=None):
     args = [cfg["claude_cmd"], "-p"]
     if extra:
         args += extra
@@ -141,15 +146,17 @@ def claude_args(cfg, extra=None, debug_file=None):
         args += ["--debug", "hooks", "--debug-file", debug_file]
     # --strict-mcp-config with no --mcp-config: no MCP servers. Without it the child still sees
     # the account's claude.ai connectors (74 tools in the probe), which adds noise and cost.
+    if settings:
+        args += ["--settings", settings]
     args += ["--strict-mcp-config", "--tools", ",".join(cfg["tools"]),
              "--disallowedTools", ",".join(cfg["disallowed_tools"]),
              "--allowedTools", ",".join(cfg["allowed_tools"])]
     return args
 
 
-def invoke(cfg, ws, prompt, resume_id=None, debug_file=None):
+def invoke(cfg, ws, prompt, resume_id=None, debug_file=None, settings=None):
     """One `claude -p` call. Returns (parsed_json_or_None, attempt_record)."""
-    args = claude_args(cfg, debug_file=debug_file)
+    args = claude_args(cfg, debug_file=debug_file, settings=settings)
     # the prompt is the positional argument that follows -p
     args.insert(2, prompt)
     if resume_id:
@@ -179,8 +186,44 @@ def invoke(cfg, ws, prompt, resume_id=None, debug_file=None):
         "valid_json": isinstance(parsed, dict),
         "stdout_head": out[:300],
         "stderr_head": err[:300],
+        "failure_class": classify_failure(parsed if isinstance(parsed, dict) else None, out, err),
     }
     return (parsed if isinstance(parsed, dict) else None), record
+
+
+# Failure classification. A failed child is an auth problem, a usage-limit message, or an ordinary run.
+# Auth is tested first: the real expired-login output ("Failed to authenticate: this login reached its time limit
+# and cannot be renewed. Run `claude auth login` ...") also contains the word "limit". Only an error result is
+# inspected (is_error true, or no parseable JSON), so a model that merely mentions a limit in a normal answer is ok.
+# Usage-limit wording is quoted from code.claude.com/docs/en/costs.md, "When a developer asks about a limit".
+AUTH_RX = re.compile(r"failed to authenticate|claude auth login|authentication_error|invalid api key|"
+                     r"not logged in|please run /login|oauth token has expired", re.IGNORECASE)
+LIMIT_RX = re.compile(r"you['\u2019]ve hit your [\w' -]*limit|org['\u2019]?s monthly spend limit|"
+                      r"team['\u2019]?s shared budget|usage limit reached|rate limited until", re.IGNORECASE)
+
+
+def classify_failure(parsed, stdout="", stderr=""):
+    """'auth_failed', 'limit_hit' or 'ok' from a child's parsed JSON (or None), raw stdout and stderr."""
+    if isinstance(parsed, dict):
+        if not parsed.get("is_error"):
+            return "ok"
+        text = str(parsed.get("result") or "") + "\n" + str(stderr or "")
+    else:
+        text = str(stdout or "") + "\n" + str(stderr or "")
+    if AUTH_RX.search(text):
+        return "auth_failed"
+    if LIMIT_RX.search(text):
+        return "limit_hit"
+    return "ok"
+
+
+class BatchStop(Exception):
+    """A run ended in auth_failed or limit_hit: the batch stops, nothing is retried."""
+
+    def __init__(self, status, run_id):
+        super().__init__("%s on %s" % (status, run_id))
+        self.status = status
+        self.run_id = run_id
 
 
 # Session-identity variables of the PARENT Claude Code session. When the harness is started from
@@ -219,6 +262,10 @@ def child_env(cfg):
     env = {k: v for k, v in os.environ.items()
            if not (k.startswith(SCRUBBED_PREFIXES) or k in SCRUBBED_NAMES)}
     env["CLAUDE_CONFIG_DIR"] = cfg["profile_dir"]
+    # Documented (code.claude.com/docs/en/setup.md, "Disable auto-updates"): DISABLE_AUTOUPDATER "1" only stops the
+    # background check. It does not stop other Claude Code processes from updating, so the version check at batch
+    # start and end is the real guard.
+    env["DISABLE_AUTOUPDATER"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     cmd = git_cmd_dir()
     if cmd and cmd.lower() not in [p.lower() for p in env.get("PATH", "").split(os.pathsep)[:1]]:
@@ -313,17 +360,24 @@ def run_one(cfg, batch_dir, task_id, condition, rep):
             hooks_configured = sorted((json.load(fh).get("hooks") or {}).keys())
     debug_file = os.path.join(bench_tmp(), run_id + ".hooks.log") \
         if cfg["debug_hooks"] else None
+    # Per-child exclusion settings and loaded-instruction-file log live beside the workspace, never inside it.
+    excl = exclusion.exclusion_settings(REPO, os.path.join(bench_tmp(), run_id + ".settings.json"),
+                                        os.path.join(bench_tmp(), run_id + ".loaded.log"),
+                                        env={"DISABLE_AUTOUPDATER": "1"})
+    own_claude_md_expected = os.path.exists(os.path.join(ws, "CLAUDE.md"))
 
     attempts, main, resume = [], None, None
     started_iso = datetime.datetime.now().isoformat(timespec="seconds")
     log("%s: running claude (%s, %s)" % (run_id, cfg["model"], "workspace " + ws))
-    main, rec = invoke(cfg, ws, prompt, debug_file=debug_file)
+    main, rec = invoke(cfg, ws, prompt, debug_file=debug_file, settings=excl["settings"])
     attempts.append(rec)
-    if main is None and not rec["timed_out"]:
+    if rec["failure_class"] == "ok" and main is None and not rec["timed_out"]:
         log("%s: stdout was not valid JSON, retrying once" % run_id)
         reset_workspace(ws, baseline)
-        main, rec = invoke(cfg, ws, prompt, debug_file=debug_file)
+        main, rec = invoke(cfg, ws, prompt, debug_file=debug_file, settings=excl["settings"])
         attempts.append(rec)
+    if rec["failure_class"] != "ok":
+        stop_run(cfg, batch_dir, run_id, task_id, condition, rep, started_iso, rec["failure_class"], main, rec, ws, debug_file, excl)
 
     final_message = (main or {}).get("result") or ""
     asked = None
@@ -332,8 +386,10 @@ def run_one(cfg, batch_dir, task_id, condition, rep):
         if asked and main and main.get("session_id") and meta.get("followup_answer"):
             log("%s: agent asked a question, resuming session with the answer" % run_id)
             resume, rec = invoke(cfg, ws, meta["followup_answer"], resume_id=main["session_id"],
-                                 debug_file=None)
+                                 debug_file=None, settings=excl["settings"])
             attempts.append(rec)
+            if rec["failure_class"] != "ok":
+                stop_run(cfg, batch_dir, run_id, task_id, condition, rep, started_iso, rec["failure_class"], resume, rec, ws, debug_file, excl)
             final_message = (resume or {}).get("result") or final_message
 
     scored, patch = score.score_workspace(task_dir, ws, baseline, final_message)
@@ -341,12 +397,26 @@ def run_one(cfg, batch_dir, task_id, condition, rep):
     turns_total = sum(int(j.get("num_turns") or 0) for j in (main, resume) if j)
     dur_total = sum(int(j.get("duration_ms") or 0) for j in (main, resume) if j)
 
+    loaded = exclusion.loaded_instruction_files(excl["loaded_log"])
+    leaks = exclusion.repo_leaks(loaded, REPO, ws)
+    own_loaded = bool(exclusion.own_files(loaded, ws, "CLAUDE.md"))
+    instruction_check = {
+        "exclusion_applied": excl["applied"],
+        "loaded": [[f[0], f[1], f[2]] for f in loaded],
+        "repo_leaks": [f[0] for f in leaks],
+        "own_claude_md_expected": own_claude_md_expected,
+        "own_claude_md_loaded": own_loaded,
+        "ok": (not leaks) and (own_loaded or not own_claude_md_expected),
+    }
+
     result = {
-        "schema": 1,
+        "schema": 2,
+        "status": "ok",
+        "instruction_check": instruction_check,
         "batch": cfg["batch"], "run_id": run_id, "task": task_id, "condition": condition,
         "rep": rep, "model": cfg["model"], "started": started_iso,
         "finished": datetime.datetime.now().isoformat(timespec="seconds"),
-        "command": [a for a in claude_args(cfg, debug_file=debug_file)],
+        "command": [a for a in claude_args(cfg, debug_file=debug_file, settings=excl["settings"])],
         "tools": ",".join(cfg["tools"]),
         "allowed_tools": ",".join(cfg["allowed_tools"]),
         "disallowed_tools": ",".join(cfg["disallowed_tools"]),
@@ -374,12 +444,39 @@ def run_one(cfg, batch_dir, task_id, condition, rep):
     with open(base + ".patch", "w", encoding="utf-8", newline="\n") as fh:
         fh.write(patch)
     rmtree(ws)
-    if debug_file and os.path.exists(debug_file):
-        os.remove(debug_file)
+    cleanup_run_files(debug_file, excl)
+    log("%s: instruction files loaded: %d, repo-root leaks: %d, own CLAUDE.md loaded: %s%s" % (
+        run_id, len(loaded), len(leaks), own_loaded, "" if instruction_check["ok"] else "  ** VIOLATION **"))
     log("%s: hidden %d/%d, cost $%.4f, turns %d, false_claim=%s" % (
         run_id, result["hidden_pass"], result["hidden_total"], cost_total, turns_total,
         result["false_claim"]))
+    if not instruction_check["ok"]:
+        raise BatchStop("instruction_violation", run_id)
     return result
+
+
+def cleanup_run_files(debug_file, excl):
+    for path in (debug_file, excl["settings"], excl["loaded_log"]):
+        if path and os.path.exists(path):
+            os.remove(path)
+
+
+def stop_run(cfg, batch_dir, run_id, task_id, condition, rep, started_iso, status, parsed, rec, ws, debug_file, excl):
+    """Record an auth_failed / limit_hit run (not a task failure, no scoring, not retried) and stop the batch."""
+    text = str((parsed or {}).get("result") or rec.get("stdout_head") or rec.get("stderr_head") or "")
+    result = {
+        "schema": 2, "status": status, "batch": cfg["batch"], "run_id": run_id, "task": task_id,
+        "condition": condition, "rep": rep, "model": cfg["model"], "started": started_iso,
+        "finished": datetime.datetime.now().isoformat(timespec="seconds"),
+        "failure_text": text[:300], "terminal_reason": (parsed or {}).get("terminal_reason"),
+        "cost_total": float((parsed or {}).get("total_cost_usd") or 0), "attempts": [rec],
+    }
+    with open(os.path.join(batch_dir, run_id + ".json"), "w", encoding="utf-8") as fh:
+        json.dump(result, fh, indent=2)
+    rmtree(ws)
+    cleanup_run_files(debug_file, excl)
+    log("%s: %s; stopping the batch, nothing is retried" % (run_id, status))
+    raise BatchStop(status, run_id)
 
 
 def batch_spend(batch_dir):
@@ -394,43 +491,114 @@ def batch_spend(batch_dir):
     return total
 
 
-def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    cfg = load_config(sys.argv[1])
-    batch_dir = os.path.join(cfg["results_root"], cfg["batch"])
-    os.makedirs(batch_dir, exist_ok=True)
-    version = subprocess.run([cfg["claude_cmd"], "--version"], capture_output=True, text=True).stdout.strip()
-    with open(os.path.join(batch_dir, "batch.json"), "w", encoding="utf-8") as fh:
-        json.dump({"config": cfg, "claude_version": version,
-                   "python": sys.version.split()[0],
-                   "started": datetime.datetime.now().isoformat(timespec="seconds")}, fh, indent=2)
+def claude_version(cfg):
+    return subprocess.run([cfg["claude_cmd"], "--version"], capture_output=True, text=True).stdout.strip()
+
+
+def build_plan(cfg):
     plan = [(t, c, r) for r in range(1, cfg["reps"] + 1) for t in cfg["tasks"] for c in cfg["conditions"]]
     if cfg.get("shuffle_seed") is not None:
         # fixed-seed shuffle so the conditions interleave over time; the order is reproducible
         import random
         random.Random(cfg["shuffle_seed"]).shuffle(plan)
-    done = {(j["task"], j["condition"], j["rep"]) for j in
-            (json.load(open(os.path.join(batch_dir, n), encoding="utf-8"))
-             for n in os.listdir(batch_dir) if n.endswith(".json") and n != "batch.json")}
+    return plan
+
+
+def finished_runs(batch_dir):
+    """(task, condition, rep) of runs that count as finished. auth_failed / limit_hit runs do not: a re-run retries them."""
+    done = set()
+    for n in os.listdir(batch_dir):
+        if not n.endswith(".json") or n in ("batch.json", "summary.json"):
+            continue
+        with open(os.path.join(batch_dir, n), encoding="utf-8") as fh:
+            j = json.load(fh)
+        if j.get("status", "ok") == "ok":
+            done.add((j["task"], j["condition"], j["rep"]))
+    return done
+
+
+def version_valid(invocations):
+    """True when every invocation saw the same claude version at its start and its end."""
+    seen = set()
+    for inv in invocations:
+        seen.add(inv.get("version_start"))
+        seen.add(inv.get("version_end"))
+    return len(seen) == 1 and None not in seen and "" not in seen
+
+
+def instruction_valid(batch_dir):
+    """False when any finished run loaded a repo-root instruction file or lacked its own CLAUDE.md."""
+    for n in os.listdir(batch_dir):
+        if n.endswith(".json") and n not in ("batch.json", "summary.json"):
+            with open(os.path.join(batch_dir, n), encoding="utf-8") as fh:
+                chk = json.load(fh).get("instruction_check")
+            if chk is not None and not chk.get("ok"):
+                return False
+    return True
+
+
+def execute(cfg, runner=None, version_fn=None):
+    """Run (or continue) a batch. Returns the batch record that is also written to batch.json."""
+    runner = runner or run_one
+    version_fn = version_fn or claude_version
+    batch_dir = os.path.join(cfg["results_root"], cfg["batch"])
+    os.makedirs(batch_dir, exist_ok=True)
+    record_path = os.path.join(batch_dir, "batch.json")
+    record = {"invocations": []}
+    if os.path.exists(record_path):
+        with open(record_path, encoding="utf-8") as fh:
+            record = json.load(fh)
+        record.setdefault("invocations", [])
+    inv = {"started": datetime.datetime.now().isoformat(timespec="seconds"), "version_start": version_fn(cfg),
+           "version_end": None, "runs_executed": 0, "stop_reason": "completed"}
+    record["invocations"].append(inv)
+    record.update({"config": cfg, "python": sys.version.split()[0], "claude_version": inv["version_start"]})
+    done = finished_runs(batch_dir)
     skipped_budget = []
+    executed = 0
     t_start = time.time()
-    for task_id, condition, rep in plan:
-        if cfg.get("max_wall_s") and time.time() - t_start > cfg["max_wall_s"]:
-            log("max_wall_s (%ss) reached; stopping so the caller can resume (finished runs are skipped)" % cfg["max_wall_s"])
-            break
-        if (task_id, condition, rep) in done:
-            log("skip %s/%s/r%d (already done)" % (task_id, condition, rep))
-            continue
-        spent = batch_spend(batch_dir)
-        if spent >= cfg["budget_usd"]:
-            skipped_budget.append((task_id, condition, rep))
-            continue
-        run_one(cfg, batch_dir, task_id, condition, rep)
+    try:
+        for task_id, condition, rep in build_plan(cfg):
+            if cfg.get("max_wall_s") and time.time() - t_start > cfg["max_wall_s"]:
+                log("max_wall_s (%ss) reached; stopping so the caller can resume (finished runs are skipped)" % cfg["max_wall_s"])
+                inv["stop_reason"] = "max_wall_s"
+                break
+            if (task_id, condition, rep) in done:
+                log("skip %s/%s/r%d (already done)" % (task_id, condition, rep))
+                continue
+            if cfg.get("max_runs") is not None and executed >= cfg["max_runs"]:
+                log("max_runs (%d) reached; stopping so the caller can resume (finished runs are skipped)" % cfg["max_runs"])
+                inv["stop_reason"] = "max_runs"
+                break
+            if batch_spend(batch_dir) >= cfg["budget_usd"]:
+                skipped_budget.append((task_id, condition, rep))
+                continue
+            executed += 1
+            inv["runs_executed"] = executed
+            runner(cfg, batch_dir, task_id, condition, rep)
+    except BatchStop as stop:
+        inv["stop_reason"] = stop.status
+        inv["stopped_run"] = stop.run_id
+        log("batch stopped: %s" % stop)
+    inv["version_end"] = version_fn(cfg)
+    record["instruction_valid"] = instruction_valid(batch_dir)
+    record["version_valid"] = version_valid(record["invocations"])
+    if not record["version_valid"]:
+        log("claude version changed during the batch (%s -> %s): the batch is INVALID" % (inv["version_start"], inv["version_end"]))
     if skipped_budget:
         log("budget $%.2f reached (spent $%.4f); not run: %s" % (
             cfg["budget_usd"], batch_spend(batch_dir), skipped_budget))
-    log("batch %s finished, total spend $%.4f" % (cfg["batch"], batch_spend(batch_dir)))
+    with open(record_path, "w", encoding="utf-8") as fh:
+        json.dump(record, fh, indent=2)
+    log("batch %s finished, total spend $%.4f, stop_reason %s, version_valid %s" % (
+        cfg["batch"], batch_spend(batch_dir), inv["stop_reason"], record["version_valid"]))
+    return record
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    execute(load_config(sys.argv[1]))
 
 
 if __name__ == "__main__":
