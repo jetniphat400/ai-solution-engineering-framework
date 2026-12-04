@@ -971,9 +971,17 @@ def _raise(exc):
     raise exc
 
 
-class FaultInjectionTests(Base):
-    """Every write point of the hook in three modes: transient lock (retried, normal success), persistent lock (visible block,
-    nothing changed, no temp file) and mid-operation failure (first step done, second fails: rolled back)."""
+class FaultBase(Base):
+    """Fault-injection helpers shared by the lock/rollback tests and the fail-open-gap tests."""
+
+    def governed(self):
+        self.start()
+        return self.snap()
+
+    def governed_g0(self):
+        self.start()
+        self.ups("/se approve G0 standard")
+        return self.snap()
 
     def setUp(self):
         super().setUp()
@@ -1036,6 +1044,12 @@ class FaultInjectionTests(Base):
         self.assertEqual(fault.raised, fault.times)
         self.assertTrue(self.sleeps and sum(self.sleeps) <= se.RETRY_BUDGET_S)
         self.assertFalse([n for n in self.tree() if ".tmp-" in n])
+
+
+
+class FaultInjectionTests(FaultBase):
+    """Every write point of the hook in three modes: transient lock (retried, normal success), persistent lock (visible block,
+    nothing changed, no temp file) and mid-operation failure (first step done, second fails: rolled back)."""
 
     # -- retry policy ---------------------------------------------------------------------------
     def test_retry_budget_is_at_most_two_seconds_and_non_transient_errors_are_not_retried(self):
@@ -1102,10 +1116,6 @@ class FaultInjectionTests(Base):
         self.assertIn("Delete the file .se/state.json", out["reason"])
 
     # -- approve -------------------------------------------------------------------------------
-    def governed(self):
-        self.start()
-        return self.snap()
-
     def test_approve_transient_replace_lock_is_retried(self):
         self.governed()
         fault = self.inject(Fault("replace", "state.json", times=4))
@@ -1147,11 +1157,6 @@ class FaultInjectionTests(Base):
         self.assertIn("Recovery: Type /se archive", out["reason"])
 
     # -- archive -------------------------------------------------------------------------------
-    def governed_g0(self):
-        self.start()
-        self.ups("/se approve G0 standard")
-        return self.snap()
-
     def archive_dir_exists(self):
         return os.path.isdir(self.abs(".se/archive"))
 
@@ -1245,6 +1250,244 @@ class FaultInjectionTests(Base):
         out = self.ups("/se approve G0 standard")[0]
         self.assertNotEqual(out.get("decision"), "block")
         self.assertEqual(self.state()["lane"], "standard")
+
+
+class FailOpenGapTests(FaultBase):
+    """S1-5b-h2: no /se command ends as 'internal error (allowed)', read_log keeps its line rules, the per-invocation
+    retry deadline is 10 s in total."""
+
+    def write_bytes(self, rel, data):
+        path = self.abs(rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with self.real_open(path, "wb") as fh:
+            fh.write(data)
+
+    def hook(self, event, data):
+        return se.run(event, dict(data, cwd=self.proj), self.proj)
+
+    # (a) archive: a failing log mark leaves nothing behind ---------------------------------------
+    def test_archive_log_mark_failure_leaves_no_jsonl_or_dirs_and_blocks(self):
+        self.governed()
+        before = self.snap()
+        real_size = se.file_size
+
+        def size(path):
+            if os.path.basename(path) == "approvals.log":
+                raise PermissionError(13, "Access is denied")
+            return real_size(path)
+        self._patch(mock.patch.object(se, "file_size", size))
+        out = self.ups("/se archive")[0]
+        self.assertEqual(out.get("decision"), "block", out)
+        self.assertIn("approvals.log is locked", out["reason"])
+        self.assertEqual(self.snap(), before)
+        self.assertFalse([n for n in self.tree() if n.startswith(".se/archive")])
+        self.assertTrue(self.has_state())
+
+    # (b) non-UTF-8 log -------------------------------------------------------------------------
+    def test_non_utf8_log_on_archive_blocks_and_points_at_the_log(self):
+        self.governed()
+        self.write_bytes(".se/approvals.log", b'{"event": "run_created"}\n\xff\xfe\n')
+        before = self.snap()
+        out = self.hook("user-prompt-submit", {"prompt": "/se archive", "session_id": "s1"})
+        self.assertIsNotNone(out)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("Inspect .se/approvals.log", out["reason"])
+        self.assertEqual(self.snap(), before)
+        self.assertFalse([n for n in self.tree() if n.startswith(".se/archive")])
+
+    def test_non_utf8_log_on_approve_is_a_block_not_an_allow(self):
+        self.governed()
+        self.write_bytes(".se/approvals.log", b"\xff\xfe\n")
+        out = self.hook("user-prompt-submit", {"prompt": "/se approve G0 standard", "session_id": "s1"})
+        self.assertIsNotNone(out)
+        self.assertEqual(out["decision"], "block")
+
+    def test_non_utf8_gitignore_does_not_lose_the_approval_output(self):
+        self.governed()
+        self.write_bytes(".se/.gitignore", b"\xff\xfe\n")
+        out = self.hook("user-prompt-submit", {"prompt": "/se approve G0 standard", "session_id": "s1"})
+        self.assertIn("The user approved G0", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_unknown_lane_in_state_blocks_an_approval(self):
+        self.governed()
+        st = self.state()
+        st["lane"] = "bogus"
+        self.write(".se/state.json", json.dumps(st))
+        out = self.hook("user-prompt-submit", {"prompt": "/se approve G1", "session_id": "s1"})
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("unknown lane", out["reason"])
+
+    def test_non_string_lane_in_state_is_unreadable_for_every_se_command(self):
+        self.governed()
+        st = self.state()
+        st["lane"] = ["standard"]
+        self.write(".se/state.json", json.dumps(st))
+        for prompt in ("/se approve G1", "/se Add health", "/se maintain fix"):
+            out = self.hook("user-prompt-submit", {"prompt": prompt, "session_id": "s1"})
+            self.assertIsNotNone(out, prompt)
+            text = out.get("reason") or out["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("unreadable", text, prompt)
+        self.assertEqual(self.hook("user-prompt-submit", {"prompt": "/se archive", "session_id": "s1"})["hookSpecificOutput"]
+                         ["hookEventName"], "UserPromptSubmit")
+
+    def test_unsafe_run_id_is_archived_under_a_corrupt_name_inside_se_archive(self):
+        self.governed()
+        st = self.state()
+        st["run_id"] = "../../escape"
+        self.write(".se/state.json", json.dumps(st))
+        out = self.hook("user-prompt-submit", {"prompt": "/se archive", "session_id": "s1"})
+        self.assertIn("archived run corrupt-", out["hookSpecificOutput"]["additionalContext"])
+        self.assertFalse(os.path.exists(os.path.join(self.root, "escape")))
+
+    def test_deeply_nested_state_json_is_unreadable_not_a_crash(self):
+        self.governed()
+        self.write(".se/state.json", "[" * 200000)
+        out = self.hook("user-prompt-submit", {"prompt": "/se approve G0 standard", "session_id": "s1"})
+        self.assertEqual(out["decision"], "block")
+
+    def test_backstop_blocks_a_se_command_on_an_unexpected_exception(self):
+        self._patch(mock.patch.object(se, "new_run", side_effect=RuntimeError("boom")))
+        out = self.hook("user-prompt-submit", {"prompt": "/se Add GET /health", "session_id": "s1"})
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("RuntimeError", out["reason"])
+        out = self.hook("user-prompt-submit", {"prompt": "hello", "session_id": "s1"})
+        self.assertIsNone(out)                                    # a normal prompt is untouched
+
+    # (c) read_log -----------------------------------------------------------------------------
+    def test_read_log_keeps_exotic_separators_inside_a_line(self):
+        rec = '{"event": "run_created", "run_id": "R", "x": "a%sb"}'
+        raw = "\r\n".join([rec % " ", rec % "\x85", rec % "\x1c", rec % "\x0b", rec % "\x0c"]) + "\r\n"
+        self.write_bytes(".se/approvals.log", raw.encode("utf-8"))
+        records, bad = se.read_log(self.proj)
+        #   and \x85 are legal inside a JSON string: one record each. The raw control characters are invalid JSON,
+        # so each of those lines is one unreadable line (never two or more pieces).
+        self.assertEqual((len(records), bad), (2, 3))
+        self.assertEqual(records[0]["x"], "a b")
+        self.assertEqual(records[1]["x"], "a\x85b")
+
+    # (d) per-invocation deadline --------------------------------------------------------------
+    def fake_clock(self):
+        clock = [0.0]
+        self._patch(mock.patch.object(se, "_now", lambda: clock[0]))
+        self._patch(mock.patch.object(se, "_sleep", lambda s: (self.sleeps.append(s), clock.__setitem__(0, clock[0] + s))))
+        return clock
+
+    @staticmethod
+    def locked():
+        raise PermissionError(13, "Access is denied")
+
+    def test_deadline_caps_all_retries_of_one_invocation_at_ten_seconds(self):
+        self.fake_clock()
+        se.start_invocation()
+        raised = []
+        for _ in range(12):
+            try:
+                se.retry_io(self.locked)
+            except OSError as exc:
+                raised.append(type(exc))
+        self.assertLessEqual(sum(self.sleeps), se.INVOCATION_DEADLINE_S + 1e-9)
+        self.assertGreater(sum(self.sleeps), se.INVOCATION_DEADLINE_S - 0.3)
+        self.assertEqual(raised[0], PermissionError)                       # first calls fail on the 2 s per-operation budget
+        self.assertEqual(raised[-1], se.DeadlineExceeded)                  # later calls fail at once on the deadline
+        n = len(self.sleeps)
+        with self.assertRaises(se.DeadlineExceeded):
+            se.retry_io(self.locked)
+        self.assertEqual(len(self.sleeps), n)                              # no sleep after the deadline
+
+    def test_deadline_is_not_set_outside_an_invocation(self):
+        self.fake_clock()
+        se._deadline[0] = None
+        with self.assertRaises(PermissionError) as cm:
+            se.retry_io(self.locked)
+        self.assertNotIsInstance(cm.exception, se.DeadlineExceeded)
+
+    def test_deadline_user_prompt_submit_returns_a_visible_block(self):
+        self.governed()
+        clock = self.fake_clock()
+        real_read = se.read_text
+
+        def slow_locked(path):
+            if os.path.basename(path) == "state.json":
+                se.retry_io(self.locked)
+            return real_read(path)
+        for _ in range(6):                                                  # a first, slow operation eats the deadline
+            try:
+                se.start_invocation()
+                clock[0] += 0.0
+                break
+            except Exception:
+                pass
+        self._patch(mock.patch.object(se, "read_text", slow_locked))
+        self._patch(mock.patch.object(se, "start_invocation", lambda: se._deadline.__setitem__(0, clock[0] - 1.0)))
+        out = self.hook("user-prompt-submit", {"prompt": "/se approve G0 standard", "session_id": "s1"})
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("retry deadline", out["reason"])
+
+    def test_deadline_pre_tool_use_in_a_governed_project_denies(self):
+        self.governed_g0()
+        clock = self.fake_clock()
+        real_read = se.read_text
+
+        def locked_state(path):
+            if os.path.basename(path) == "state.json":
+                se.retry_io(self.locked)
+            return real_read(path)
+        self._patch(mock.patch.object(se, "read_text", locked_state))
+        self._patch(mock.patch.object(se, "start_invocation", lambda: se._deadline.__setitem__(0, clock[0] - 1.0)))
+        out = self.hook("pre-tool-use", {"tool_name": "Write", "tool_input": {"file_path": self.abs("src/a.py"), "content": "x"}})
+        self.assertEqual(self.verdict(out), "deny")
+        self.assertIn("retry deadline", self.reason(out))
+
+    def test_deadline_stop_keeps_the_missing_baseline_handling(self):
+        try:
+            subprocess.run(["git", "--version"], capture_output=True, check=True)
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("git not available")
+        for args in (["init", "-q"], ["config", "user.email", "t@example.invalid"], ["config", "user.name", "t"]):
+            subprocess.run(["git"] + args, cwd=self.proj, capture_output=True, check=True)
+        self.write("README.md", "hi")
+        subprocess.run(["git", "add", "-A"], cwd=self.proj, capture_output=True, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=self.proj, capture_output=True, check=True)
+        self.start()
+        self.advance("G0")
+        self.ups("go on")
+        self.assertIsNone(self.stop("just chatting"))                       # baseline readable: no change, no requirement
+        clock = self.fake_clock()
+        real_read = se.read_text
+
+        def locked_baseline(path):
+            if path.endswith("-baseline.json"):
+                se.retry_io(self.locked)
+            return real_read(path)
+        self._patch(mock.patch.object(se, "read_text", locked_baseline))
+        self._patch(mock.patch.object(se, "start_invocation", lambda: se._deadline.__setitem__(0, clock[0] - 1.0)))
+        out = self.hook("stop", {"session_id": "s1", "last_assistant_message": "just chatting"})
+        self.assertEqual(out["decision"], "block")                          # existing missing-baseline handling, as before
+        self.assertIn("no usable git baseline", out["reason"])
+
+    def test_every_event_calls_start_invocation(self):
+        with mock.patch.object(se, "start_invocation") as start:
+            for event in ("user-prompt-submit", "pre-tool-use", "stop"):
+                self.hook(event, {"prompt": "x", "tool_name": "Read", "session_id": "s1"})
+        self.assertEqual(start.call_count, 3)
+
+    # (e) template ------------------------------------------------------------------------------
+    def test_template_blocks_a_failing_user_prompt_hook_and_nothing_else_changed(self):
+        path = os.path.join(REPO, "templates", "project", ".claude", "settings.template.json")
+        with open(path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        ups = cfg["hooks"]["UserPromptSubmit"][0]["hooks"][0]
+        self.assertEqual(ups, {"type": "command", "command": "{{PYTHON}}",
+                               "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/se_hook.py", "user-prompt-submit"],
+                               "timeout": 30, "onFailure": "block"})
+        pre = cfg["hooks"]["PreToolUse"][0]["hooks"][0]
+        self.assertEqual((pre["timeout"], pre["onFailure"]), (30, "block"))
+        stop = cfg["hooks"]["Stop"][0]["hooks"][0]
+        self.assertEqual(stop, {"type": "command", "command": "{{PYTHON}}",
+                                "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/se_hook.py", "stop"], "timeout": 30})
+        self.assertEqual(cfg["model"], "sonnet")
+        self.assertEqual(len(cfg["permissions"]["deny"]), 6)
+        self.assertEqual(sorted(cfg), ["hooks", "model", "permissions"])
 
 
 if __name__ == "__main__":

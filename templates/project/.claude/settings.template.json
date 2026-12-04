@@ -18,7 +18,8 @@
             "type": "command",
             "command": "{{PYTHON}}",
             "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/se_hook.py", "user-prompt-submit"],
-            "timeout": 30
+            "timeout": 30,
+            "onFailure": "block"
           }
         ]
       }

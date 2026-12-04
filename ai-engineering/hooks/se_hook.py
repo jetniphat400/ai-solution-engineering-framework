@@ -23,6 +23,7 @@ those of the raw .md file of that date):
 Python 3.8+, standard library only.
 """
 import datetime
+import errno
 import hashlib
 import itertools
 import json
@@ -58,6 +59,9 @@ RETRY_BUDGET_S = 2.0
 RETRY_FIRST_DELAY_S = 0.01
 RETRY_MAX_DELAY_S = 0.25
 TRANSIENT_WINERRORS = (5, 32, 33)      # access denied, sharing violation, lock violation
+# On top of the per-operation budget, all retries of one hook invocation share one deadline, so a hook that keeps hitting
+# locks answers (block / deny) well inside Claude Code's hook timeout instead of being cancelled.
+INVOCATION_DEADLINE_S = 10.0
 
 STATUS_TOKENS = ("DONE_VERIFIED", "CONDITIONAL_PASS", "REPLAN_REQUIRED", "REQUIREMENT_AMBIGUOUS",
                  "SECURITY_BLOCKED", "ENVIRONMENT_UNAVAILABLE", "NEEDS_HUMAN")
@@ -99,11 +103,25 @@ def se_path(project, *parts):
 
 
 _sleep = time.sleep                    # tests replace this so retry loops run instantly
+_now = time.monotonic                  # tests replace this to drive the invocation deadline
+_deadline = [None]                     # monotonic time at which this invocation stops retrying; None = no limit
 _TMP_SEQ = itertools.count(1)
 
 
 class StoreError(Exception):
     """A recording operation could not be completed. str() is the message shown to the user in a block."""
+
+
+class DeadlineExceeded(OSError):
+    """The per-invocation retry deadline is used up; never retried, so every caller unwinds at once."""
+
+
+def start_invocation():
+    _deadline[0] = _now() + INVOCATION_DEADLINE_S
+
+
+def _deadline_error(exc):
+    return DeadlineExceeded(errno.EBUSY, "still locked after the %d s retry deadline of this hook call" % INVOCATION_DEADLINE_S)
 
 
 def is_transient(exc):
@@ -112,15 +130,23 @@ def is_transient(exc):
 
 def retry_io(op):
     """Run op(); retry a transient OSError with short backoff (total sleep <= RETRY_BUDGET_S), then re-raise it.
-    Any other OSError is raised at once."""
+    Any other OSError is raised at once. All retries of one invocation also share INVOCATION_DEADLINE_S: once it is
+    used up the next transient failure raises DeadlineExceeded instead of sleeping."""
     waited, delay = 0.0, RETRY_FIRST_DELAY_S
     while True:
         try:
             return op()
+        except DeadlineExceeded:
+            raise
         except OSError as exc:
             if not is_transient(exc) or waited >= RETRY_BUDGET_S:
                 raise
+            remaining = None if _deadline[0] is None else _deadline[0] - _now()
+            if remaining is not None and remaining <= 0:
+                raise _deadline_error(exc) from exc
             pause = min(delay, RETRY_BUDGET_S - waited)
+            if remaining is not None:
+                pause = min(pause, remaining)
             _sleep(pause)
             waited += pause
             delay = min(delay * 2, RETRY_MAX_DELAY_S)
@@ -230,7 +256,7 @@ def append_line(path, obj, retry=True):
 
 
 def safe_name(text):
-    return re.sub(r"[^A-Za-z0-9_.-]", "_", text or "nosession")[:80]
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(text or "nosession"))[:80]
 
 
 def rel_path(project, path):
@@ -260,10 +286,14 @@ def read_state(project):
         return False, None
     try:
         state = json.loads(read_text(path))
-    except (OSError, ValueError):
+    except DeadlineExceeded:
+        raise
+    except (OSError, ValueError, RecursionError):
         return True, None
     if not isinstance(state, dict) or not isinstance(state.get("gates_passed"), dict):
         return True, None
+    if state.get("lane") is not None and not isinstance(state.get("lane"), str):
+        return True, None               # an unhashable lane would crash every lane lookup
     return True, state
 
 
@@ -281,7 +311,9 @@ def read_log(project):
     records, bad = [], 0
     if not os.path.exists(path):
         return records, bad
-    for line in read_text(path).splitlines():
+    # Split on "\n" only (read_text already turns "\r\n" into "\n"): str.splitlines() would also break a line at
+    # \x0b, \x0c, \x1c-\x1e, \x85, \u2028 and \u2029 and change what counts as an unreadable line.
+    for line in read_text(path).split("\n"):
         line = line.strip()
         if not line:
             continue
@@ -290,7 +322,7 @@ def read_log(project):
             if not isinstance(rec, dict):
                 raise ValueError("not an object")
             records.append(rec)
-        except ValueError:
+        except (ValueError, RecursionError):
             bad += 1
     return records, bad
 
@@ -387,6 +419,8 @@ def validate_approve(state, gate, lane_arg):
         return False, "There is no active run. Start one with: /se <your request>"
     lane = state.get("lane")
     passed = state["gates_passed"]
+    if lane is not None and lane not in LANES:
+        return False, "state.json holds an unknown lane %r. Investigate .se/state.json, then archive it with /se archive." % (lane,)
     if gate == "G0":
         if lane_arg is None:
             return False, "G0 selects the lane. Type: /se approve G0 <fast|standard|controlled>"
@@ -465,6 +499,7 @@ def new_run(project, mode, request, data, prompt):
              "request": request, "lane": None, "gates_passed": {}, "created_at": now_iso(), "updated_at": now_iso()}
     state_path = se_path(project, "state.json")
     se_dir_existed = os.path.isdir(se_path(project))
+    require_readable_log(project)
     mark = log_mark(project)
     try:
         write_json_atomic(state_path, state)
@@ -498,6 +533,7 @@ def record_approval(project, state, gate, lane_arg, data, prompt):
         previous = read_bytes(state_path)
     except OSError as exc:
         raise store_failure(STATE_REL, exc)
+    require_readable_log(project)
     mark = log_mark(project)
     if gate == "G0":
         state["lane"] = lane_arg
@@ -525,10 +561,32 @@ def record_approval(project, state, gate, lane_arg, data, prompt):
         raise store_failure(LOG_REL, exc)
 
 
+RUN_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,100}")
+
+
+def log_unreadable(exc, verb="Not archived"):
+    """StoreError for an approvals.log that exists but cannot be read as UTF-8 text."""
+    return StoreError("%s: .se/approvals.log cannot be read (%s). Inspect .se/approvals.log: it may be corrupt or not "
+                      "UTF-8. Fix or restore it, then type the command again. Code edits stay blocked meanwhile." %
+                      (verb, getattr(exc, "reason", None) or getattr(exc, "strerror", None) or type(exc).__name__))
+
+
+def require_readable_log(project, verb="Not recorded"):
+    """An approval or a new run is only worth recording when approvals.log can be replayed afterwards."""
+    try:
+        read_log(project)
+    except ValueError as exc:
+        raise log_unreadable(exc, verb)
+    except OSError as exc:
+        raise store_failure(LOG_REL, exc)
+
+
 def archive_run(project, state, data, prompt):
-    """Write archive/<run>/approvals.jsonl, append archived, then move state.json (the commit point, last because it is
-    the step most exposed to a lock). Any failure undoes the earlier steps; the run stays active and governed."""
-    run_id = state.get("run_id") if state else "corrupt-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    """Take the log mark, write archive/<run>/approvals.jsonl, append archived, then move state.json (the commit point, last
+    because it is the step most exposed to a lock). Any failure undoes the earlier steps; the run stays active and governed."""
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    state_run = state.get("run_id") if state else None
+    run_id = state_run if isinstance(state_run, str) and RUN_ID_RE.fullmatch(state_run) and state_run not in (".", "..") else "corrupt-" + stamp
     archive_dir = se_path(project, "archive")
     dest = os.path.join(archive_dir, run_id)
     archive_existed, dest_existed = os.path.isdir(archive_dir), os.path.isdir(dest)
@@ -544,15 +602,17 @@ def archive_run(project, state, data, prompt):
 
     try:
         records, _ = read_log(project)
+    except ValueError as exc:           # UnicodeDecodeError: the file exists but is not UTF-8 text
+        raise log_unreadable(exc)
     except OSError as exc:
         raise store_failure(LOG_REL, exc)
-    text = "".join(json.dumps(rec, sort_keys=True) + "\n" for rec in records if rec.get("run_id") == run_id)
+    mark = log_mark(project)            # before anything is created: a failure here has nothing to clean up
+    text = "".join(json.dumps(rec, sort_keys=True) + "\n" for rec in records if state_run is not None and rec.get("run_id") == state_run)
     try:
         write_bytes_atomic(jsonl, text.encode("utf-8"))
     except OSError as exc:
         cleanup()
         raise store_failure(".se/archive/%s/approvals.jsonl" % run_id, exc)
-    mark = log_mark(project)
     try:
         log_event(project, "archived", state or {"run_id": run_id}, data, prompt)
     except OSError as exc:
@@ -611,7 +671,7 @@ def ensure_tmp(project):
     gi = se_path(project, ".gitignore")
     try:
         lines = read_text(gi).splitlines()
-    except OSError:
+    except (OSError, ValueError):       # unreadable or not UTF-8: treated as absent, the ignore line is appended
         lines = None
     if lines is None or SE_GITIGNORE_LINE not in [ln.strip() for ln in lines]:
         def add_line():
@@ -731,7 +791,7 @@ def handle_user_prompt_submit(data, project):
         if is_governed(project):      # a project that is not governed is never written to
             snapshot_baseline(project, data.get("session_id"))
             cleanup_tmp(project)
-    except OSError:
+    except (OSError, ValueError):
         pass
     return out, note
 
@@ -1019,12 +1079,32 @@ HANDLERS = {"user-prompt-submit": handle_user_prompt_submit, "pre-tool-use": han
 
 def run(event, data, project=None):
     project = project or project_dir(data)
+    start_invocation()
     try:
         out, note = HANDLERS[event](data, project)
+    except DeadlineExceeded as exc:
+        # The files stayed locked for the whole invocation deadline. Each event answers visibly or fails closed.
+        if event == "user-prompt-submit":
+            out, note = block("Not processed: .se/ stayed locked past the %d s retry deadline (%s). Nothing was recorded. Close any "
+                              "program that has the .se folder open (editor, antivirus scan, sync client) and type the command "
+                              "again." % (INVOCATION_DEADLINE_S, exc.strerror)), "deadline exhausted (blocked)"
+        elif event == "pre-tool-use" and os.path.exists(se_path(project, "state.json")):
+            out, note = deny("se_hook could not read .se/ within the %d s retry deadline in a governed run (%s). Failing closed." % (
+                INVOCATION_DEADLINE_S, exc.strerror)), "deadline exhausted (denied)"
+        else:
+            sys.stderr.write("se_hook %s error: %s\n" % (event, exc))
+            out, note = None, "deadline exhausted (allowed)"
     except Exception as exc:  # noqa: BLE001 - a hook must never crash the session
+        prompt = data.get("prompt") if isinstance(data.get("prompt"), str) else ""
         if event == "pre-tool-use" and os.path.exists(se_path(project, "state.json")):
             out, note = deny("se_hook internal error in a governed run (%s: %s). Failing closed." % (
                 type(exc).__name__, exc)), "internal error"
+        elif event == "user-prompt-submit" and prompt.lstrip().startswith("/se"):
+            # Backstop: a /se command is never silently dropped. Known causes are handled where they arise.
+            sys.stderr.write("se_hook %s error: %s: %s\n" % (event, type(exc).__name__, exc))
+            out, note = block("Not processed: se_hook hit an unexpected error (%s: %s) while handling this /se command. Nothing "
+                              "is guaranteed to be recorded. Inspect .se/state.json and .se/approvals.log, then type the command "
+                              "again." % (type(exc).__name__, exc)), "internal error (blocked /se command)"
         else:
             sys.stderr.write("se_hook %s error: %s: %s\n" % (event, type(exc).__name__, exc))
             out, note = None, "internal error (allowed)"
