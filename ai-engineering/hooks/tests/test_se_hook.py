@@ -41,6 +41,10 @@ def force_rmtree(path):
 
 class Base(unittest.TestCase):
     def setUp(self):
+        # se.run() arms a module-level retry deadline for ONE hook process. Tests call the handlers directly in one long-lived
+        # process, so a deadline left by an earlier run() (on a slow machine more than 10 s ago) must never leak into this test.
+        se._deadline[0] = None
+        self.addCleanup(se._deadline.__setitem__, 0, None)
         os.makedirs(SCRATCH_ROOT, exist_ok=True)
         self.root = os.path.join(SCRATCH_ROOT, "t%d_%d" % (os.getpid(), id(self)))
         self.addCleanup(self._prune_scratch_root)
@@ -1393,6 +1397,25 @@ class FailOpenGapTests(FaultBase):
         with self.assertRaises(se.DeadlineExceeded):
             se.retry_io(self.locked)
         self.assertEqual(len(self.sleeps), n)                              # no sleep after the deadline
+
+    def test_a_deadline_left_by_an_earlier_run_does_not_leak_into_the_next_test_on_a_slow_machine(self):
+        clock = self.fake_clock()
+        self.hook("stop", {"session_id": "s1"})                    # an earlier test's run() arms the deadline
+        self.assertIsNotNone(se._deadline[0])
+        clock[0] += 11.0                                           # the machine is slow: >10 s pass before the next test
+
+        class Next(Base):                                          # local: discovery never collects it
+            def test_a_locked_file_is_retried_not_cut_off(self):
+                def locked():
+                    raise PermissionError(13, "Access is denied")
+                with self.assertRaises(PermissionError) as cm:
+                    se.retry_io(locked)
+                self.assertNotIsInstance(cm.exception, se.DeadlineExceeded)
+
+        result = unittest.TestResult()
+        unittest.TestSuite([Next("test_a_locked_file_is_retried_not_cut_off")]).run(result)
+        self.assertEqual((result.testsRun, result.errors, result.failures), (1, [], []))
+        self.assertTrue(result.wasSuccessful())
 
     def test_deadline_is_not_set_outside_an_invocation(self):
         self.fake_clock()
