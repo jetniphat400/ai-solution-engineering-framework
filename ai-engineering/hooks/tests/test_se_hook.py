@@ -1488,6 +1488,91 @@ class FailOpenGapTests(FaultBase):
         self.assertEqual(out["decision"], "block")                          # existing missing-baseline handling, as before
         self.assertIn("no usable git baseline", out["reason"])
 
+    # (f) S1-5b-3: Stop with an unreadable state.json, and the exact /se prefix of the backstop ----------------
+    def git_governed_standard(self):
+        try:
+            subprocess.run(["git", "--version"], capture_output=True, check=True)
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("git not available")
+        for args in (["init", "-q"], ["config", "user.email", "t@example.invalid"], ["config", "user.name", "t"]):
+            subprocess.run(["git"] + args, cwd=self.proj, capture_output=True, check=True)
+        self.write("README.md", "hi")
+        subprocess.run(["git", "add", "-A"], cwd=self.proj, capture_output=True, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=self.proj, capture_output=True, check=True)
+        self.start()
+        self.advance("G0")
+        self.ups("go on")
+
+    def fail_state_read(self, make_exc):
+        """read_text of state.json raises make_exc(); every other file reads normally."""
+        real_read = se.read_text
+
+        def failing(path):
+            if os.path.basename(path) == "state.json":
+                raise make_exc()
+            return real_read(path)
+        self._patch(mock.patch.object(se, "read_text", failing))
+
+    def stop_hook(self, message):
+        return self.hook("stop", {"session_id": "s1", "last_assistant_message": message})
+
+    def test_stop_with_state_locked_past_the_deadline_needs_the_evidence_block(self):
+        self.git_governed_standard()
+        clock = self.fake_clock()
+        real_read = se.read_text
+
+        def locked_state(path):
+            if os.path.basename(path) == "state.json":
+                se.retry_io(self.locked)
+            return real_read(path)
+        self._patch(mock.patch.object(se, "read_text", locked_state))
+        self._patch(mock.patch.object(se, "start_invocation", lambda: se._deadline.__setitem__(0, clock[0] - 1.0)))
+        out = self.stop_hook("just chatting")
+        self.assertEqual(out["decision"], "block")                          # not allowed silently
+        self.assertIn("state.json could not be read", out["reason"])
+        self.assertIn("Terminal status", out["reason"])
+        self.assertIsNone(self.stop_hook(GOOD_REPORT))                      # the evidence block satisfies it
+
+    def test_stop_with_state_unreadable_by_another_oserror_takes_the_same_path_and_block_cap(self):
+        self.git_governed_standard()
+        self.fail_state_read(lambda: OSError(errno.EIO, "I/O error"))
+        for n in range(1, se.MAX_STOP_BLOCKS + 1):
+            out = self.stop_hook("just chatting")
+            self.assertEqual(out["decision"], "block", "block %d" % n)
+        out = self.stop_hook("just chatting")                               # the cap is reached: warn and let the turn end
+        self.assertNotIn("decision", out)
+        self.assertIn("letting this turn end anyway", out["systemMessage"])
+
+    def test_stop_with_corrupt_or_vanished_state_is_still_not_active(self):
+        self.git_governed_standard()
+        self.write(".se/state.json", "{")                                   # corrupt, not locked: unchanged behaviour
+        self.assertIsNone(self.stop_hook("just chatting"))
+        self.fail_state_read(lambda: FileNotFoundError(errno.ENOENT, "gone"))   # raced with a delete: no run
+        self.assertIsNone(self.stop_hook("just chatting"))
+
+    def test_read_state_raises_an_oserror_only_when_asked_to(self):
+        self.governed()
+        self.fail_state_read(lambda: OSError(errno.EIO, "I/O error"))
+        self.assertEqual(se.read_state(self.proj), (True, None))
+        with self.assertRaises(OSError):
+            se.read_state(self.proj, raise_io=True)
+
+    def test_is_se_command_is_exactly_se_or_se_and_whitespace(self):
+        for yes in ("/se", "  /se", "/se do it", "/se\ndo it", "\n/se\tdo it", "/se "):
+            self.assertTrue(se.is_se_command(yes), repr(yes))
+        for no in ("/search foo", "/session", "/seconds", "/se_x", "/sex", "please run /se later", "hello", "", "se"):
+            self.assertFalse(se.is_se_command(no), repr(no))
+
+    def test_backstop_ignores_other_commands_that_only_start_with_se(self):
+        self.governed()
+        boom = mock.Mock(side_effect=RuntimeError("boom"))
+        with mock.patch.dict(se.HANDLERS, {"user-prompt-submit": boom}):
+            for prompt in ("/se do thing", "/se", "  /se archive"):
+                out = self.hook("user-prompt-submit", {"prompt": prompt, "session_id": "s1"})
+                self.assertEqual(out["decision"], "block", prompt)
+            for prompt in ("/search foo", "/session", "/seconds 5", "please run /se later", "hello"):
+                self.assertIsNone(self.hook("user-prompt-submit", {"prompt": prompt, "session_id": "s1"}), prompt)
+
     def test_every_event_calls_start_invocation(self):
         with mock.patch.object(se, "start_invocation") as start:
             for event in ("user-prompt-submit", "pre-tool-use", "stop"):

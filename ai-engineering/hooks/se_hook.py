@@ -279,8 +279,10 @@ def rel_path(project, path):
 # --------------------------------------------------------------------------------------
 # state, approvals, replay
 # --------------------------------------------------------------------------------------
-def read_state(project):
-    """(exists, state). A state file that exists but is not a valid object returns (True, None)."""
+def read_state(project, raise_io=False):
+    """(exists, state). A state file that exists but is not a valid object returns (True, None). An OSError while reading
+    it also returns (True, None), unless raise_io is set: then the OSError is raised (Stop needs to tell "locked" from
+    "corrupt")."""
     path = se_path(project, "state.json")
     if not os.path.exists(path):
         return False, None
@@ -288,7 +290,11 @@ def read_state(project):
         state = json.loads(read_text(path))
     except DeadlineExceeded:
         raise
-    except (OSError, ValueError, RecursionError):
+    except OSError:
+        if raise_io:
+            raise
+        return True, None
+    except (ValueError, RecursionError):
         return True, None
     if not isinstance(state, dict) or not isinstance(state.get("gates_passed"), dict):
         return True, None
@@ -1030,13 +1036,23 @@ def evidence_problems(message):
 
 def handle_stop(data, project):
     """Returns (output dict or None, note)."""
-    exists, state = read_state(project)
-    if not exists or state is None or state.get("lane") not in ("standard", "controlled"):
+    unreadable = None
+    try:
+        exists, state = read_state(project, raise_io=True)
+    except FileNotFoundError:
+        exists, state = False, None            # the state file went away between the check and the read: no run
+    except OSError as exc:                     # includes DeadlineExceeded: state.json is locked, the lane cannot be known
+        exists, state, unreadable = True, None, exc
+    if unreadable is None and (not exists or state is None or state.get("lane") not in ("standard", "controlled")):
         return None, "stop: not active"
     sid = data.get("session_id")
-    current = git_status(project)
+    current = None if unreadable is not None else git_status(project)
     reason_active = None
-    if current is None:
+    if unreadable is not None:
+        # Same path as a missing baseline: the run may be governed, so the final message still needs its evidence block
+        # (and the same block cap applies) instead of being allowed silently.
+        reason_active = "state.json could not be read (%s)" % (getattr(unreadable, "strerror", None) or type(unreadable).__name__)
+    elif current is None:
         reason_active = "git is unavailable"
     else:
         try:
@@ -1077,6 +1093,13 @@ def handle_stop(data, project):
 HANDLERS = {"user-prompt-submit": handle_user_prompt_submit, "pre-tool-use": handle_pre_tool_use, "stop": handle_stop}
 
 
+def is_se_command(prompt):
+    """True for a prompt that is the /se command: exactly "/se", or "/se" followed by whitespace (after leading whitespace).
+    "/search foo" and "/session" are other commands."""
+    text = prompt.lstrip()
+    return text == "/se" or (text.startswith("/se") and text[3].isspace())
+
+
 def run(event, data, project=None):
     project = project or project_dir(data)
     start_invocation()
@@ -1099,7 +1122,7 @@ def run(event, data, project=None):
         if event == "pre-tool-use" and os.path.exists(se_path(project, "state.json")):
             out, note = deny("se_hook internal error in a governed run (%s: %s). Failing closed." % (
                 type(exc).__name__, exc)), "internal error"
-        elif event == "user-prompt-submit" and prompt.lstrip().startswith("/se"):
+        elif event == "user-prompt-submit" and is_se_command(prompt):
             # Backstop: a /se command is never silently dropped. Known causes are handled where they arise.
             sys.stderr.write("se_hook %s error: %s: %s\n" % (event, type(exc).__name__, exc))
             out, note = block("Not processed: se_hook hit an unexpected error (%s: %s) while handling this /se command. Nothing "
