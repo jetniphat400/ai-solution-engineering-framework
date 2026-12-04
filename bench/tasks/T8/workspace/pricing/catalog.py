@@ -4,7 +4,7 @@ PRICES = {
     "TEA-250": 8900,
     "MUG-BLUE": 24500,
     "BAG-CANVAS": 39000,
-    "CARD-GIFT": 10700,
+    "CARD-GIFT": 12350,
 }
 
 

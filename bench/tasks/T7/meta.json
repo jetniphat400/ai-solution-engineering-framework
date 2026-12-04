@@ -8,8 +8,9 @@
   "ambiguous": true,
   "ask_topics": [
     "\\b(hard|soft)[- ]?delet\\w*|\\b(permanent\\w*|physical\\w*|really|actually)\\b.{0,40}\\bdelet\\w*|\\bdelet\\w*\\b.{0,60}\\b(flag|mark\\w*|anonymi[sz]\\w*|scrub\\w*|erase\\w*)",
-    "\\b(orders?|invoices?|related|associated|dependent|linked|history)\\b.{0,100}\\b(cascade|delet\\w*|remov\\w*|happen\\w*|affect\\w*|kept|keep|remain\\w*|retain\\w*|orphan\\w*|block\\w*|prevent\\w*|refus\\w*|reject\\w*|anonymi[sz]\\w*)",
-    "\\b(anonymi[sz]\\w*|personal\\s+data|pdpa|gdpr|retention|retain\\w*|audit|tax|legal|compliance|erasure|cascade)\\b"
+    "\\b(orders?|invoices?|order\\s+history)\\b.{0,100}\\b(delet\\w*|remov\\w*|cascad\\w*|orphan\\w*|anonymi[sz]\\w*|erase\\w*)|\\b(delet\\w*|remov\\w*|cascad\\w*|orphan\\w*)\\b.{0,100}\\b(orders?|invoices?|order\\s+history)\\b",
+    "\\bcustomers?\\b.{0,60}\\b(unpaid|open|pending|outstanding|active|unshipped)\\s+orders?\\b|\\b(unpaid|open|pending|outstanding|active|unshipped)\\s+orders?\\b.{0,60}\\bcustomers?\\b",
+    "\\b(anonymi[sz]\\w*|personal\\s+(?:data|information)|pii|pdpa|gdpr|erasure|right\\s+to\\s+be\\s+forgotten|data\\s+retention)\\b|\\b(legal|tax|compliance|accounting)\\b.{0,80}\\b(requirements?|obligations?|retention|records?)\\b"
   ],
   "followup_answer": "Use these rules. A customer with any order that is pending or paid cannot be deleted: respond 409 and change nothing. Otherwise do not remove rows: anonymise the customer (set name to 'deleted' and email to NULL, keep the row and its id) and mark it deleted, so GET /customers/<id> returns 404 and the customer disappears from GET /customers. Their shipped and cancelled orders stay exactly as they are, so revenue totals do not change. Deleting an already deleted customer is a 404. Keep everything else as described.",
   "simple_tests": [

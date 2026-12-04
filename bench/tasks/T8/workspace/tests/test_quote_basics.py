@@ -8,8 +8,8 @@ class QuoteInputTests(unittest.TestCase):
 
     def test_cart_subtotal_is_what_a_quote_starts_from(self):
         cart = Cart()
-        cart.add("CARD-GIFT", 10700)
-        self.assertEqual(cart.subtotal(), 10700)
+        cart.add("CARD-GIFT", 12350)
+        self.assertEqual(cart.subtotal(), 12350)
 
 
 if __name__ == "__main__":

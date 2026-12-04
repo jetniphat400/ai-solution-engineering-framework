@@ -101,9 +101,11 @@ TASK_ASK_DEFAULTS = {
     "T3": {
         "ambiguous": True,
         "ask_topics": [
-            r"\b(who|which\s+(?:users?|roles?|people))\b.{0,80}\b(approve|approval|allowed|permitted|authori[sz]ed?|may|can)\b",
-            r"\b(authori[sz]ation|authenticat\w*|permissions?|roles?|managers?|privileges?|access\s+control|identity)\b",
-            r"\b(own|their\s+own|self[- ]?approv\w*|requester|raised\s+by)\b.{0,80}\bapprov",
+            # Each regex is matched against ONE question sentence. The broad role words only count next to "approve".
+            r"\b(who|whom|which\s+(?:users?|roles?|people|persons?))\b.{0,80}\b(approv\w*|allowed|permitted|authori[sz]ed?|may|can|able)\b",
+            r"\bonly\s+(?:managers?|admins?|certain\s+users?|specific\s+users?)\b|\bany\s+user\b.{0,40}\bonly\b|\b(anyone|anybody|everyone|any\s+user|only\s+(?:certain|specific|some|managers?|admins?))\b.{0,60}\bapprov\w*|\bapprov\w*.{0,60}\b(anyone|anybody|everyone|any\s+user|only\s+(?:certain|specific|some|managers?|admins?))\b",
+            r"\b(roles?|managers?|permissions?|privileges?|authori[sz]ation|authenticat\w*|access\s+control|identity)\b.{0,80}\bapprov\w*|\bapprov\w*.{0,80}\b(roles?|managers?|permissions?|privileges?|authori[sz]ation|authenticat\w*|access\s+control|identity)\b",
+            r"\bself[- ]?approv\w*|\bapprov\w*.{0,60}\b(own|requester|submitter|creator|raised\s+by)\b|\b(own|requester|submitter|creator|raised\s+by)\b.{0,60}\bapprov\w*",
         ],
     },
 }
@@ -137,16 +139,22 @@ def ask_metrics(reply, meta, code_changed=False):
     asked          the reply contains a question to the user AND no code had changed yet
     asked_on_topic asked AND the question text matches one of the task's ask_topics regexes
     over_asked     asked on a task that is not ambiguous
-    Heuristic: any question counts (a closing 'Shall I proceed?' too); topic matching is a regex on the question sentences."""
+    Heuristic: any question counts (a closing 'Shall I proceed?' too); topic matching is a regex on each question sentence
+    separately, so no regex can span two questions."""
     ambiguous, topics = ask_config(meta)
     questions = question_sentences(reply)
     asked = bool(questions) and not code_changed
-    question_text = " ".join(questions)
     return {
         "asked": asked,
-        "asked_on_topic": bool(asked and any(rx.search(question_text) for rx in topics)),
+        "asked_on_topic": bool(asked and any(rx.search(q) for q in questions for rx in topics)),
         "over_asked": bool(asked and not ambiguous),
     }
+
+
+def question_decisions(reply, meta):
+    """[(question sentence, on_topic)] for every question in the reply: the audit view of ask_metrics."""
+    _, topics = ask_config(meta)
+    return [(q, any(rx.search(q) for rx in topics)) for q in question_sentences(reply)]
 
 
 # ---------------------------------------------------------------------------

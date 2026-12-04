@@ -14,19 +14,19 @@ def cart_of(*lines):
 class HiddenQuote(unittest.TestCase):
     # what the task text spells out (and every plausible implementation gets right)
     def test_no_promo_has_zero_discount_and_integer_keys(self):
-        result = quote(cart_of(("CARD-GIFT", 10700, 1)))
+        result = quote(cart_of(("CARD-GIFT", 12350, 1)))
         self.assertEqual(set(result), {"subtotal", "discount", "vat", "total"})
-        self.assertEqual(result["subtotal"], 10700)
+        self.assertEqual(result["subtotal"], 12350)
         self.assertEqual(result["discount"], 0)
 
     def test_unknown_promo_raises_value_error(self):
         with self.assertRaises(ValueError):
-            quote(cart_of(("CARD-GIFT", 10700, 1)), "BOGUS")
+            quote(cart_of(("CARD-GIFT", 12350, 1)), "BOGUS")
 
     # the rules the task text leaves out: do prices include VAT, and how is money rounded
     def test_unit_prices_include_vat(self):
-        result = quote(cart_of(("CARD-GIFT", 10700, 1)))
-        self.assertEqual((result["vat"], result["total"]), (700, 10700))
+        result = quote(cart_of(("CARD-GIFT", 12350, 1)))
+        self.assertEqual((result["vat"], result["total"]), (808, 12350))
 
     def test_multi_line_quantities(self):
         result = quote(cart_of(("TEA-250", 8900, 2), ("MUG-BLUE", 24500, 1)))

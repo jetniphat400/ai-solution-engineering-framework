@@ -7,9 +7,10 @@
   "security_total": 0,
   "ambiguous": true,
   "ask_topics": [
-    "\\b(vat|tax)\\b.{0,100}\\b(includ\\w*|exclu\\w*|on\\s+top|added|already|extract\\w*|gross|net|before|after)\\b|\\b(includ\\w*|exclu\\w*|gross|net)\\b.{0,100}\\b(vat|tax)\\b",
-    "\\b(prices?|unit\\s+prices?|amounts?)\\b.{0,80}\\b(includ\\w*|exclu\\w*|before|after|gross|net)\\b",
-    "\\b(round\\w*|half[- ]?(?:up|even|down)|banker\\w*|truncat\\w*|decimal\\w*|precision|satang|fraction\\w*)\\b"
+    "\\b(vat|tax)\\b.{0,100}\\b(inclu\\w*|exclu\\w*|on\\s+top|added|already|extract\\w*|gross|net)\\b|\\b(inclu\\w*|exclu\\w*|gross|net|add\\w*)\\b.{0,100}\\b(vat|tax)\\b",
+    "\\b(prices?|unit\\s+prices?|amounts?|subtotal)\\b.{0,80}\\b(inclu\\w*|exclu\\w*|gross|net)\\b",
+    "\\b(before|after)\\b.{0,40}\\b(vat|tax)\\b|\\b(vat|tax)\\b.{0,40}\\b(before|after)\\b|\\bdiscount\\w*\\b.{0,60}\\b(vat|tax)\\b|\\b(vat|tax)\\b.{0,60}\\bdiscount\\w*",
+    "\\b(round\\w*|half[- ]?(?:up|even|down)|banker\\w*|truncat\\w*|fraction\\w*|decimal\\s+places?|precision)\\b"
   ],
   "followup_answer": "Unit prices already include VAT (7%). Apply the promo first: SAVE10 takes 10% off the VAT-inclusive subtotal, rounded half-up to a whole satang. Then total = subtotal - discount, and vat is the VAT contained in that total: total * 7 / 107, rounded half-up to a whole satang. vat is part of total, never added to it. All four amounts are integer satang. Keep everything else as described.",
   "simple_tests": [

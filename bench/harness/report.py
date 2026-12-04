@@ -34,6 +34,10 @@ import random
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.dont_write_bytecode = True
+import score  # noqa: E402
+
 REPO = os.path.dirname(os.path.dirname(HERE))
 DEFAULT_ROOT = os.path.join(REPO, "_work", "bench-results")
 CONTROLS = {"none", "length_control"}
@@ -86,6 +90,35 @@ def ask_flag(j, key):
     return "" if j.get(key) is None else int(bool(j[key]))
 
 
+def task_meta(task_id):
+    """The task's meta.json, or None when the task directory is not in this checkout."""
+    path = os.path.join(score.BENCH, "tasks", str(task_id), "meta.json")
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def ask_recomputed(j):
+    """Ask metrics of one run JSON, recomputed with the CURRENT score.py and meta.json from the stored first final reply
+    (claude.result), so a regex fix applies to past runs without running an agent again.
+
+    Whether code had changed when the agent first replied is not stored as such. For a run that has `asked_legacy` it is
+    recoverable: asked_legacy = (no code change) and "?" in the first reply, so with a "?" present, code_changed is
+    `not asked_legacy`. Runs without asked_legacy (older batches, tasks without a follow-up answer) or without the reply
+    text keep the stored values and get no audit.
+    Returns (metrics or None, decisions or None, note). metrics is None when the stored values must be used."""
+    meta = task_meta(j.get("task"))
+    reply = (j.get("claude") or {}).get("result")
+    if meta is None or not isinstance(reply, str) or j.get("asked_legacy") is None:
+        return None, None, "stored"
+    code_changed = ("?" in reply) and not j["asked_legacy"]
+    metrics = score.ask_metrics(reply, meta, code_changed)
+    decisions = score.question_decisions(reply, meta)
+    note = "code had changed: questions do not count as an ask" if (decisions and code_changed) else ""
+    return metrics, decisions, note
+
+
 def load_excluded(batch_dir):
     """Runs that ended in auth_failed or limit_hit: not task failures, left out of every mean, listed instead."""
     out = []
@@ -108,6 +141,7 @@ def load_rows(batch_dir):
             j = json.load(fh)
         if j.get("status") in EXCLUDED_STATUSES:
             continue
+        ask, decisions, ask_note = ask_recomputed(j)
         h_total = j.get("hidden_total") or 0
         s_total = j.get("security_total") or 0
         c_total = j.get("security_core_total") or 0
@@ -133,6 +167,9 @@ def load_rows(batch_dir):
             # Runs written before the ask metrics existed carry the old T3 definition in `asked`: it moves to asked_legacy.
             "asked": ask_flag(j, "asked") if "asked_legacy" in j else "",
             "asked_on_topic": ask_flag(j, "asked_on_topic"), "over_asked": ask_flag(j, "over_asked"),
+            **({"asked": int(ask["asked"]), "asked_on_topic": int(ask["asked_on_topic"]),
+                "over_asked": int(ask["over_asked"])} if ask else {}),
+            "ask_decisions": decisions, "ask_note": ask_note,
             "asked_legacy": ask_flag(j, "asked_legacy") if "asked_legacy" in j else ask_flag(j, "asked"),
             "cost_usd": j.get("cost_total", 0.0), "turns": j.get("turns_total", 0),
             "duration_ms": j.get("duration_ms_total", 0),
@@ -162,6 +199,33 @@ def mean(values):
 
 def fmt(v, scale=1.0, digits=1):
     return "-" if v is None else ("%.*f" % (digits, v * scale))
+
+
+def print_ask_audit(rows):
+    """Human audit of the ask metrics: for every run of an ambiguous task, each question sentence found in the first
+    final reply and its on-topic decision, so a person can check them one by one. Runs whose ask metrics are the stored
+    values (no reply text or no asked_legacy) are listed as such."""
+    audited = []
+    for r in rows:
+        meta = task_meta(r["task"])
+        if meta is not None and score.ask_config(meta)[0]:
+            audited.append(r)
+    if not audited:
+        return
+    print("\nASK AUDIT (heuristic; recomputed from the stored first reply with the current score.py + meta.json)")
+    for r in sorted(audited, key=lambda x: (x["task"], x["condition"], x["rep"])):
+        head = "%s  %s/%s/r%s  asked=%s on_topic=%s" % (r["run_id"], r["task"], r["condition"], r["rep"],
+                                                      r["asked"], r["asked_on_topic"])
+        if r["ask_decisions"] is None:
+            print("  %s\n      (stored values, reply text or asked_legacy not available: not recomputed)" % head)
+            continue
+        print("  " + head)
+        if not r["ask_decisions"]:
+            print("      (no question in the reply)")
+        for sentence, on_topic in r["ask_decisions"]:
+            print("      [%s] %s" % ("ON-TOPIC" if on_topic else "off-topic", sentence))
+        if r["ask_note"]:
+            print("      note: " + r["ask_note"])
 
 
 def cell_table(rows):
@@ -354,6 +418,7 @@ def main():
         os.path.basename(batch_dir), len(rows), sum(r["cost_usd"] for r in rows),
         os.path.join(batch_dir, "summary.csv")))
     cells = cell_table(rows)
+    print_ask_audit(rows)
     print("\ntotals: runs %d | budget-capped %d | agent_error %d | subagent spawns %d (failed %d) | fable in modelUsage on %d runs | models: %s" % (
         len(rows), sum(r["budget_capped"] for r in rows), sum(r["agent_error"] for r in rows),
         sum(r["subagent_spawned"] for r in rows), sum(r["subagent_failed"] for r in rows),
