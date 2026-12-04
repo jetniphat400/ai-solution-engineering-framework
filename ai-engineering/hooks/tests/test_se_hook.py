@@ -2,6 +2,8 @@
 Synthetic stdin objects; scratch dirs live under <repo>/_work/tmp (git-ignored) and are removed after every test.
 Python 3.8+, standard library."""
 import ast
+import builtins
+import errno
 import io
 import json
 import os
@@ -10,6 +12,7 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOOKS_DIR = os.path.dirname(HERE)
@@ -935,6 +938,313 @@ class HousekeepingAndCliTests(Base):
             self.assertEqual(hooks[0]["command"], "{{PYTHON}}")
             self.assertEqual(hooks[0]["args"][0], "${CLAUDE_PROJECT_DIR}/.claude/hooks/se_hook.py")
         self.assertTrue(cfg["permissions"]["deny"])
+
+
+class Fault:
+    """Fault injector for se_hook: raises for matching os.replace / open calls.
+    kind: "replace" (os.replace whose destination basename == name), "append" (open for append), "read" (open for reading),
+    "write" (open for writing, text or binary) -- each on a file whose basename == name.
+    times: number of failures before calls succeed again (None = always). skip: matching calls let through first."""
+
+    def __init__(self, kind, name, times=None, skip=0, exc=None):
+        self.kind, self.name, self.times, self.skip, self.exc = kind, name, times, skip, exc
+        self.seen = self.raised = 0
+
+    def matches(self, basename):
+        """The file itself or its atomic-write temp file (<name>.tmp-<pid>-<n>)."""
+        return basename == self.name or basename.startswith(self.name + ".tmp-")
+
+    def should_fail(self):
+        self.seen += 1
+        if self.seen <= self.skip:
+            return False
+        if self.times is not None and self.raised >= self.times:
+            return False
+        self.raised += 1
+        return True
+
+    def error(self):
+        return self.exc or PermissionError(13, "Access is denied")
+
+
+def _raise(exc):
+    raise exc
+
+
+class FaultInjectionTests(Base):
+    """Every write point of the hook in three modes: transient lock (retried, normal success), persistent lock (visible block,
+    nothing changed, no temp file) and mid-operation failure (first step done, second fails: rolled back)."""
+
+    def setUp(self):
+        super().setUp()
+        self.sleeps = []
+        self._patches = []
+        self.addCleanup(self._unpatch)
+        self.real_open, self.real_replace = open, os.replace
+        self._patch(mock.patch.object(se, "_sleep", self.sleeps.append))
+
+    def _patch(self, patcher):
+        patcher.start()
+        self._patches.append(patcher)
+
+    def _unpatch(self):
+        while self._patches:
+            self._patches.pop().stop()
+
+    def inject(self, fault):
+        real_open, real_replace = builtins.open, os.replace      # chain: a second fault stacks on the first
+
+        def fake_replace(src, dst, *a, **k):
+            if fault.kind == "replace" and os.path.basename(dst) == fault.name and fault.should_fail():
+                raise fault.error()
+            return real_replace(src, dst, *a, **k)
+
+        def fake_open(file, mode="r", *a, **k):
+            if isinstance(file, (str, bytes, os.PathLike)) and fault.matches(os.path.basename(os.fsdecode(file))):
+                m = mode if isinstance(mode, str) else "r"
+                kind = "append" if "a" in m else "write" if ("w" in m or "+" in m) else "read"
+                if kind == fault.kind and fault.should_fail():
+                    raise fault.error()
+            return real_open(file, mode, *a, **k)
+
+        self._patch(mock.patch.object(se.os, "replace", fake_replace))
+        self._patch(mock.patch("builtins.open", fake_open))
+        return fault
+
+    def release(self):
+        self._unpatch()
+        self._patch(mock.patch.object(se, "_sleep", self.sleeps.append))
+
+    def snap(self):
+        files = {}
+        for rel in self.tree():
+            p = self.abs(rel)
+            if os.path.isfile(p):
+                with self.real_open(p, "rb") as fh:
+                    files[rel] = fh.read()
+        return self.tree(), files
+
+    def assert_blocked_unchanged(self, out, before, text="Nothing changed"):
+        self.assertEqual(out.get("decision"), "block", out)
+        self.assertIn(text, out["reason"])
+        self.assertEqual(self.snap(), before)
+        self.assertFalse([n for n in self.tree() if ".tmp-" in n], "temp file left behind")
+        self.assertTrue(self.sleeps and sum(self.sleeps) <= se.RETRY_BUDGET_S + 1e-9)
+
+    def assert_success(self, out, fault):
+        self.assertNotEqual(out.get("decision"), "block", out)
+        self.assertEqual(fault.raised, fault.times)
+        self.assertTrue(self.sleeps and sum(self.sleeps) <= se.RETRY_BUDGET_S)
+        self.assertFalse([n for n in self.tree() if ".tmp-" in n])
+
+    # -- retry policy ---------------------------------------------------------------------------
+    def test_retry_budget_is_at_most_two_seconds_and_non_transient_errors_are_not_retried(self):
+        calls = []
+
+        def locked():
+            calls.append(1)
+            raise PermissionError(13, "locked")
+        with self.assertRaises(PermissionError):
+            se.retry_io(locked)
+        self.assertGreater(len(calls), 3)
+        self.assertLessEqual(sum(self.sleeps), 2.0)
+        self.assertGreater(sum(self.sleeps), 1.5)
+        self.sleeps.clear()
+        with self.assertRaises(OSError):
+            se.retry_io(lambda: _raise(OSError(errno.ENOSPC, "disk full")))
+        self.assertEqual(self.sleeps, [])
+
+    def test_sharing_violation_winerror_32_is_transient(self):
+        n = []
+
+        def op():
+            n.append(1)
+            if len(n) < 3:
+                err = OSError(13, "in use")
+                err.winerror = 32
+                raise err
+            return "ok"
+        self.assertEqual(se.retry_io(op), "ok")
+
+    # -- new_run -------------------------------------------------------------------------------
+    def test_new_run_transient_replace_lock_is_retried(self):
+        fault = self.inject(Fault("replace", "state.json", times=3))
+        out = self.ups("/se Add GET /health")
+        self.assert_success(out[0], fault)
+        self.assertEqual([r["event"] for r in self.log()], ["run_created"])
+        self.assertEqual(self.state()["run_id"], self.log()[0]["run_id"])
+
+    def test_new_run_persistent_lock_blocks_and_does_not_run_ungoverned(self):
+        before = self.snap()
+        self.inject(Fault("replace", "state.json"))
+        out = self.ups("/se Add GET /health")[0]
+        self.assert_blocked_unchanged(out, before)
+        self.assertIn("state.json is locked", out["reason"])
+        self.assertFalse(self.has_state())
+        self.assertEqual(self.log(), [])
+
+    def test_new_run_mid_operation_log_failure_rolls_back_state(self):
+        before = self.snap()
+        self.inject(Fault("append", "approvals.log"))
+        out = self.ups("/se Add GET /health")[0]
+        self.assert_blocked_unchanged(out, before)
+        self.assertIn("approvals.log is locked", out["reason"])
+        self.assertFalse(self.has_state())
+
+    def test_new_run_rollback_failure_names_the_manual_recovery_step(self):
+        self.inject(Fault("append", "approvals.log"))
+        orig_remove = os.remove
+        self._patch(mock.patch.object(se.os, "remove", lambda p: _raise(PermissionError(13, "locked"))
+                                      if os.path.basename(p) == "state.json" else orig_remove(p)))
+        out = self.ups("/se Add GET /health")[0]
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("Partly recorded", out["reason"])
+        self.assertIn("Delete the file .se/state.json", out["reason"])
+
+    # -- approve -------------------------------------------------------------------------------
+    def governed(self):
+        self.start()
+        return self.snap()
+
+    def test_approve_transient_replace_lock_is_retried(self):
+        self.governed()
+        fault = self.inject(Fault("replace", "state.json", times=4))
+        out = self.ups("/se approve G0 standard")
+        self.assert_success(out[0], fault)
+        self.assertEqual(self.state()["lane"], "standard")
+        self.assertEqual([r["event"] for r in self.log()], ["run_created", "approved"])
+
+    def test_approve_transient_log_lock_is_retried_without_duplicate_lines(self):
+        self.governed()
+        fault = self.inject(Fault("append", "approvals.log", times=3))
+        out = self.ups("/se approve G0 standard")
+        self.assert_success(out[0], fault)
+        self.assertEqual([r["event"] for r in self.log()], ["run_created", "approved"])
+
+    def test_approve_persistent_lock_blocks_and_changes_nothing(self):
+        before = self.governed()
+        self.inject(Fault("replace", "state.json"))
+        out = self.ups("/se approve G0 standard")[0]
+        self.assert_blocked_unchanged(out, before)
+        self.assertIn("Type the command again", out["reason"])
+
+    def test_approve_mid_operation_log_failure_restores_state_bytes_and_log(self):
+        before = self.governed()
+        self.inject(Fault("append", "approvals.log"))
+        out = self.ups("/se approve G0 standard")[0]
+        self.assert_blocked_unchanged(out, before)
+        self.assertIsNone(self.state()["lane"])
+        self.release()
+        self.assertIn("G0", self.ups("/se approve G0 standard")[0]["hookSpecificOutput"]["additionalContext"])
+
+    def test_approve_rollback_failure_names_the_manual_recovery_step(self):
+        self.governed()
+        self.inject(Fault("append", "approvals.log"))
+        self.inject(Fault("replace", "state.json", skip=1))      # the new state is written, the restore is refused
+        out = self.ups("/se approve G0 standard")[0]
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("Partly recorded", out["reason"])
+        self.assertIn("Recovery: Type /se archive", out["reason"])
+
+    # -- archive -------------------------------------------------------------------------------
+    def governed_g0(self):
+        self.start()
+        self.ups("/se approve G0 standard")
+        return self.snap()
+
+    def archive_dir_exists(self):
+        return os.path.isdir(self.abs(".se/archive"))
+
+    def test_archive_transient_lock_is_retried(self):
+        self.governed_g0()
+        fault = self.inject(Fault("replace", "state.json", times=3))
+        out = self.ups("/se archive")
+        self.assert_success(out[0], fault)
+        self.assertFalse(self.has_state())
+        self.assertEqual([r["event"] for r in self.log()], ["run_created", "approved", "archived"])
+        run_dir = self.abs(".se/archive/" + self.log()[0]["run_id"])
+        self.assertTrue(os.path.exists(os.path.join(run_dir, "state.json")))
+        self.assertTrue(os.path.exists(os.path.join(run_dir, "approvals.jsonl")))
+
+    def test_archive_persistent_lock_on_the_move_rolls_back_everything(self):
+        before = self.governed_g0()
+        self.inject(Fault("replace", "state.json"))
+        out = self.ups("/se archive")[0]
+        self.assert_blocked_unchanged(out, before)
+        self.assertFalse(self.archive_dir_exists())
+        self.assertTrue(self.has_state())
+
+    def test_archive_mid_operation_log_failure_removes_the_jsonl_copy(self):
+        before = self.governed_g0()
+        self.inject(Fault("append", "approvals.log"))
+        out = self.ups("/se archive")[0]
+        self.assert_blocked_unchanged(out, before)
+        self.assertFalse(self.archive_dir_exists())
+
+    def test_archive_persistent_lock_on_the_jsonl_write_changes_nothing(self):
+        before = self.governed_g0()
+        self.inject(Fault("write", "approvals.jsonl"))
+        out = self.ups("/se archive")[0]
+        self.assert_blocked_unchanged(out, before)
+
+    def test_archive_rollback_failure_names_the_manual_recovery_step(self):
+        self.governed_g0()
+        self.inject(Fault("replace", "state.json"))                # the move is refused
+        self._patch(mock.patch.object(se, "truncate_file", lambda *a, **k: _raise(PermissionError(13, "locked"))))
+        out = self.ups("/se archive")[0]
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("Partly recorded", out["reason"])
+        self.assertIn("Delete the last line of .se/approvals.log", out["reason"])
+
+    def test_non_transient_write_error_is_a_visible_block_without_retries(self):
+        before = self.snap()
+        self.inject(Fault("replace", "state.json", exc=OSError(errno.ENOSPC, "No space left on device")))
+        out = self.ups("/se Add GET /health")[0]
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("could not be written", out["reason"])
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(self.snap(), before)
+
+    # -- reads ---------------------------------------------------------------------------------
+    def test_pre_tool_use_retries_a_transient_state_read(self):
+        self.governed_g0()
+        fault = self.inject(Fault("read", "state.json", times=3))
+        out = self.pre("Write", file_path=self.abs("src/app.py"), content="x")
+        self.assertEqual(fault.raised, 3)
+        self.assertEqual(self.verdict(out), "deny")
+        self.assertIn("G1", self.reason(out))
+        self.assertNotIn("unreadable", self.reason(out))
+
+    def test_pre_tool_use_still_fails_closed_when_the_state_stays_unreadable(self):
+        self.governed_g0()
+        self.inject(Fault("read", "state.json"))
+        out = self.pre("Write", file_path=self.abs("src/app.py"), content="x")
+        self.assertEqual(self.verdict(out), "deny")
+        self.assertIn("unreadable", self.reason(out))
+        self.assertLessEqual(sum(self.sleeps), se.RETRY_BUDGET_S)
+
+    def test_corrupt_state_is_not_retried(self):
+        self.governed_g0()
+        self.write(".se/state.json", "{not json")
+        out = self.pre("Write", file_path=self.abs("src/app.py"), content="x")
+        self.assertIn("unreadable", self.reason(out))
+        self.assertEqual(self.sleeps, [])
+
+    # -- per-prompt bookkeeping never blocks ------------------------------------------------------
+    def test_persistently_locked_tmp_write_does_not_block_the_prompt(self):
+        self.governed_g0()
+        fault = self.inject(Fault("write", "s1-baseline.json"))
+        out = self.ups("please continue")[0]
+        self.assertGreater(fault.raised, 1)                         # it was retried
+        self.assertNotEqual((out or {}).get("decision"), "block")
+        self.assertIn("additionalContext", out["hookSpecificOutput"])
+
+    def test_locked_tmp_does_not_stop_an_approval_from_being_recorded(self):
+        self.governed()
+        self.inject(Fault("write", "s1-baseline.json"))
+        out = self.ups("/se approve G0 standard")[0]
+        self.assertNotEqual(out.get("decision"), "block")
+        self.assertEqual(self.state()["lane"], "standard")
 
 
 if __name__ == "__main__":

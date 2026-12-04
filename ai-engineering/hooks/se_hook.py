@@ -24,6 +24,7 @@ Python 3.8+, standard library only.
 """
 import datetime
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -51,6 +52,12 @@ TTL_SECONDS = 7 * 24 * 3600
 TMP_SUBDIR = "tmp"
 SE_GITIGNORE_LINE = "tmp/"
 MAX_STOP_BLOCKS = 2
+# Transient file locks (antivirus scanners, another hook process, indexers): every file operation on .se/ is retried
+# with doubling backoff until RETRY_BUDGET_S of sleeping has been spent, then the OSError propagates.
+RETRY_BUDGET_S = 2.0
+RETRY_FIRST_DELAY_S = 0.01
+RETRY_MAX_DELAY_S = 0.25
+TRANSIENT_WINERRORS = (5, 32, 33)      # access denied, sharing violation, lock violation
 
 STATUS_TOKENS = ("DONE_VERIFIED", "CONDITIONAL_PASS", "REPLAN_REQUIRED", "REQUIREMENT_AMBIGUOUS",
                  "SECURITY_BLOCKED", "ENVIRONMENT_UNAVAILABLE", "NEEDS_HUMAN")
@@ -91,19 +98,135 @@ def se_path(project, *parts):
     return os.path.join(project, ".se", *parts)
 
 
+_sleep = time.sleep                    # tests replace this so retry loops run instantly
+_TMP_SEQ = itertools.count(1)
+
+
+class StoreError(Exception):
+    """A recording operation could not be completed. str() is the message shown to the user in a block."""
+
+
+def is_transient(exc):
+    return isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in TRANSIENT_WINERRORS
+
+
+def retry_io(op):
+    """Run op(); retry a transient OSError with short backoff (total sleep <= RETRY_BUDGET_S), then re-raise it.
+    Any other OSError is raised at once."""
+    waited, delay = 0.0, RETRY_FIRST_DELAY_S
+    while True:
+        try:
+            return op()
+        except OSError as exc:
+            if not is_transient(exc) or waited >= RETRY_BUDGET_S:
+                raise
+            pause = min(delay, RETRY_BUDGET_S - waited)
+            _sleep(pause)
+            waited += pause
+            delay = min(delay * 2, RETRY_MAX_DELAY_S)
+
+
+def read_text(path):
+    def op():
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    return retry_io(op)
+
+
+def read_bytes(path):
+    def op():
+        with open(path, "rb") as fh:
+            return fh.read()
+    return retry_io(op)
+
+
+def write_text(path, text):
+    """Plain (non-atomic) overwrite with retry, for hook-owned scratch files under .se/tmp."""
+    def op():
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    retry_io(op)
+
+
+def remove_quiet(path):
+    """Delete a file with retry; True when it is gone. Never raises."""
+    try:
+        retry_io(lambda: os.remove(path))
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def write_bytes_atomic(path, data):
+    """Write to a unique temp file beside path, then os.replace it over path. On failure the temp file this call created is removed."""
+    retry_io(lambda: os.makedirs(os.path.dirname(path), exist_ok=True))
+    tmp = "%s.tmp-%d-%d" % (path, os.getpid(), next(_TMP_SEQ))
+
+    def put():
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+    try:
+        retry_io(put)
+        retry_io(lambda: os.replace(tmp, path))
+    except BaseException:
+        remove_quiet(tmp)
+        raise
+
+
 def write_json_atomic(path, obj):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp-%d" % os.getpid()
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-        json.dump(obj, fh, indent=2)
-        fh.write("\n")
-    os.replace(tmp, path)
+    write_bytes_atomic(path, (json.dumps(obj, indent=2) + "\n").encode("utf-8"))
 
 
-def append_line(path, obj):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a", encoding="utf-8", newline="\n") as fh:
-        fh.write(json.dumps(obj, sort_keys=True) + "\n")
+def file_size(path):
+    """Size in bytes, or None when the file does not exist."""
+    try:
+        return retry_io(lambda: os.path.getsize(path))
+    except FileNotFoundError:
+        return None
+
+
+def truncate_file(path, size):
+    """Restore a file to `size` bytes (None: it did not exist, so delete it). Retried; raises OSError on failure."""
+    if size is None:
+        if not remove_quiet(path):
+            raise PermissionError("cannot delete %s" % path)
+        return
+
+    def op():
+        with open(path, "r+b") as fh:
+            fh.truncate(size)
+    retry_io(op)
+
+
+def append_line(path, obj, retry=True):
+    """Append one JSON line. With retry, a failed attempt is truncated back to the original size before the next attempt,
+    so a retry can never leave a duplicated or partial line. retry=False is a single plain append (debug log only)."""
+    line = json.dumps(obj, sort_keys=True) + "\n"
+
+    def append_once():
+        with open(path, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(line)
+
+    if not retry:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        append_once()
+        return
+    retry_io(lambda: os.makedirs(os.path.dirname(path), exist_ok=True))
+    size = file_size(path)
+
+    def attempt():
+        try:
+            append_once()
+        except OSError:
+            try:
+                if file_size(path) != size:
+                    truncate_file(path, size)
+            except OSError:
+                pass
+            raise
+    retry_io(attempt)
 
 
 def safe_name(text):
@@ -136,8 +259,7 @@ def read_state(project):
     if not os.path.exists(path):
         return False, None
     try:
-        with open(path, encoding="utf-8") as fh:
-            state = json.load(fh)
+        state = json.loads(read_text(path))
     except (OSError, ValueError):
         return True, None
     if not isinstance(state, dict) or not isinstance(state.get("gates_passed"), dict):
@@ -159,18 +281,17 @@ def read_log(project):
     records, bad = [], 0
     if not os.path.exists(path):
         return records, bad
-    with open(path, encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-                if not isinstance(rec, dict):
-                    raise ValueError("not an object")
-                records.append(rec)
-            except ValueError:
-                bad += 1
+    for line in read_text(path).splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+            if not isinstance(rec, dict):
+                raise ValueError("not an object")
+            records.append(rec)
+        except ValueError:
+            bad += 1
     return records, bad
 
 
@@ -292,26 +413,165 @@ def validate_approve(state, gate, lane_arg):
     return True, ""
 
 
+STATE_REL = ".se/state.json"
+LOG_REL = ".se/approvals.log"
+
+
+def store_failure(what, exc):
+    """StoreError for a recording operation that failed before anything was changed."""
+    why = "is locked by another process" if is_transient(exc) else "could not be written (%s)" % (exc.strerror or type(exc).__name__)
+    return StoreError("Not recorded: %s %s. Nothing changed. Type the command again." % (what, why))
+
+
+def partial_failure(steps):
+    """StoreError when a rollback also failed. steps: [(what is left over, exact manual recovery step)]."""
+    left = "; ".join(s[0] for s in steps)
+    fix = " Then ".join(s[1] for s in steps)
+    return StoreError("Partly recorded: %s. The automatic undo failed too, so .se/ is inconsistent and code edits stay blocked "
+                      "until it is fixed. Recovery: %s Then type the command again. If the files stay locked, close any "
+                      "program that has the .se folder open (editor, antivirus scan, sync client) and retry." % (left, fix))
+
+
+def log_mark(project):
+    """Current size of approvals.log (None when absent): the point a failed operation rolls the log back to."""
+    try:
+        return file_size(se_path(project, "approvals.log"))
+    except OSError as exc:
+        raise store_failure(LOG_REL, exc)
+
+
+def log_rollback(project, mark):
+    """Return approvals.log to `mark` bytes (truncate, no text editing). Raises OSError when that is not possible."""
+    path = se_path(project, "approvals.log")
+    try:
+        unchanged = file_size(path) == mark
+    except OSError:
+        unchanged = False
+    if not unchanged:
+        truncate_file(path, mark)
+
+
+def rmdir_quiet(path):
+    try:
+        os.rmdir(path)
+    except OSError:
+        pass
+
+
 def new_run(project, mode, request, data, prompt):
+    """Create state.json, then append run_created. Both or neither: if the append fails the new state.json is removed."""
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     state = {"schema": SCHEMA, "run_id": "%s-%s" % (stamp, uuid.uuid4().hex[:6]), "mode": mode,
              "request": request, "lane": None, "gates_passed": {}, "created_at": now_iso(), "updated_at": now_iso()}
-    write_json_atomic(se_path(project, "state.json"), state)
-    log_event(project, "run_created", state, data, prompt, mode=mode)
+    state_path = se_path(project, "state.json")
+    se_dir_existed = os.path.isdir(se_path(project))
+    mark = log_mark(project)
+    try:
+        write_json_atomic(state_path, state)
+    except OSError as exc:
+        if not se_dir_existed:
+            rmdir_quiet(se_path(project))
+        raise store_failure(STATE_REL, exc)
+    try:
+        log_event(project, "run_created", state, data, prompt, mode=mode)
+    except OSError as exc:
+        left = []
+        try:
+            log_rollback(project, mark)
+        except OSError:
+            left.append(("the last line of .se/approvals.log may be incomplete", "Delete the last line of .se/approvals.log."))
+        if not remove_quiet(state_path):
+            left.append((".se/state.json has no matching run_created entry", "Delete the file .se/state.json."))
+        if left:
+            raise partial_failure(left)
+        if not se_dir_existed:
+            rmdir_quiet(se_path(project))
+        raise store_failure(LOG_REL, exc)
     return state
 
 
+def record_approval(project, state, gate, lane_arg, data, prompt):
+    """Write the new gate into state.json, then append approved. Both or neither: if the append fails the previous
+    state.json bytes are restored and the log is truncated back."""
+    state_path = se_path(project, "state.json")
+    try:
+        previous = read_bytes(state_path)
+    except OSError as exc:
+        raise store_failure(STATE_REL, exc)
+    mark = log_mark(project)
+    if gate == "G0":
+        state["lane"] = lane_arg
+    state["gates_passed"][gate] = {"at": now_iso(), "prompt_id": data.get("prompt_id") or ""}
+    state["updated_at"] = now_iso()
+    try:
+        write_json_atomic(state_path, state)
+    except OSError as exc:
+        raise store_failure(STATE_REL, exc)
+    try:
+        log_event(project, "approved", state, data, prompt, gate=gate, lane=state["lane"])
+    except OSError as exc:
+        left = []
+        try:
+            log_rollback(project, mark)
+        except OSError:
+            left.append(("the last line of .se/approvals.log may be incomplete", "Delete the last line of .se/approvals.log."))
+        try:
+            write_bytes_atomic(state_path, previous)
+        except OSError:
+            left.append((".se/state.json records %s but .se/approvals.log does not" % gate,
+                         "Type /se archive to archive the run (or delete the gate %s entry from .se/state.json)." % gate))
+        if left:
+            raise partial_failure(left)
+        raise store_failure(LOG_REL, exc)
+
+
 def archive_run(project, state, data, prompt):
+    """Write archive/<run>/approvals.jsonl, append archived, then move state.json (the commit point, last because it is
+    the step most exposed to a lock). Any failure undoes the earlier steps; the run stays active and governed."""
     run_id = state.get("run_id") if state else "corrupt-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    dest = se_path(project, "archive", run_id)
-    os.makedirs(dest, exist_ok=True)
-    os.replace(se_path(project, "state.json"), os.path.join(dest, "state.json"))
-    records, _ = read_log(project)
-    with open(os.path.join(dest, "approvals.jsonl"), "w", encoding="utf-8", newline="\n") as fh:
-        for rec in records:
-            if rec.get("run_id") == run_id:
-                fh.write(json.dumps(rec, sort_keys=True) + "\n")
-    log_event(project, "archived", state or {"run_id": run_id}, data, prompt)
+    archive_dir = se_path(project, "archive")
+    dest = os.path.join(archive_dir, run_id)
+    archive_existed, dest_existed = os.path.isdir(archive_dir), os.path.isdir(dest)
+    state_path = se_path(project, "state.json")
+    jsonl = os.path.join(dest, "approvals.jsonl")
+
+    def cleanup():
+        remove_quiet(jsonl)
+        if not dest_existed:
+            rmdir_quiet(dest)
+        if not archive_existed:
+            rmdir_quiet(archive_dir)
+
+    try:
+        records, _ = read_log(project)
+    except OSError as exc:
+        raise store_failure(LOG_REL, exc)
+    text = "".join(json.dumps(rec, sort_keys=True) + "\n" for rec in records if rec.get("run_id") == run_id)
+    try:
+        write_bytes_atomic(jsonl, text.encode("utf-8"))
+    except OSError as exc:
+        cleanup()
+        raise store_failure(".se/archive/%s/approvals.jsonl" % run_id, exc)
+    mark = log_mark(project)
+    try:
+        log_event(project, "archived", state or {"run_id": run_id}, data, prompt)
+    except OSError as exc:
+        try:
+            log_rollback(project, mark)
+        except OSError:
+            raise partial_failure([("the last line of .se/approvals.log may be incomplete", "Delete the last line of .se/approvals.log.")])
+        cleanup()
+        raise store_failure(LOG_REL, exc)
+    try:
+        retry_io(lambda: os.replace(state_path, os.path.join(dest, "state.json")))
+    except OSError as exc:
+        try:
+            log_rollback(project, mark)
+        except OSError:
+            raise partial_failure([(".se/approvals.log says run %s is archived but .se/state.json is still active" % run_id,
+                                    "Delete the last line of .se/approvals.log.")])
+        cleanup()
+        raise store_failure(STATE_REL, exc)
     return run_id
 
 
@@ -347,26 +607,25 @@ def blocks_path(project, session_id):
 
 def ensure_tmp(project):
     """Create .se/tmp and make sure the hook-owned .se/.gitignore ignores it (the project's own .gitignore is not touched)."""
-    os.makedirs(tmp_dir(project), exist_ok=True)
+    retry_io(lambda: os.makedirs(tmp_dir(project), exist_ok=True))
     gi = se_path(project, ".gitignore")
     try:
-        with open(gi, encoding="utf-8") as fh:
-            lines = fh.read().splitlines()
+        lines = read_text(gi).splitlines()
     except OSError:
         lines = None
     if lines is None or SE_GITIGNORE_LINE not in [ln.strip() for ln in lines]:
-        with open(gi, "a", encoding="utf-8", newline="\n") as fh:
-            fh.write(("" if lines is None or not lines else "\n") + SE_GITIGNORE_LINE + "\n")
+        def add_line():
+            with open(gi, "a", encoding="utf-8", newline="\n") as fh:
+                fh.write(("" if lines is None or not lines else "\n") + SE_GITIGNORE_LINE + "\n")
+        retry_io(add_line)
 
 
 def snapshot_baseline(project, session_id):
     """Governed projects only: callers check is_governed first, so a project without .se/state.json is never written to."""
     lines = git_status(project)
     ensure_tmp(project)
-    with open(baseline_path(project, session_id), "w", encoding="utf-8") as fh:
-        json.dump({"available": lines is not None, "lines": lines or []}, fh)
-    with open(blocks_path(project, session_id), "w", encoding="utf-8") as fh:
-        fh.write("0")
+    write_text(baseline_path(project, session_id), json.dumps({"available": lines is not None, "lines": lines or []}))
+    write_text(blocks_path(project, session_id), "0")
 
 
 def cleanup_tmp(project, now=None):
@@ -414,14 +673,14 @@ def handle_user_prompt_submit(data, project):
                 out = block("Not recorded: " + reason)
                 note = "approve rejected: " + reason
             else:
-                if gate == "G0":
-                    state["lane"] = lane_arg
-                state["gates_passed"][gate] = {"at": now_iso(), "prompt_id": data.get("prompt_id") or ""}
-                state["updated_at"] = now_iso()
-                write_json_atomic(se_path(project, "state.json"), state)
-                log_event(project, "approved", state, data, prompt, gate=gate, lane=state["lane"])
-                out = add_context("The user approved %s. %s" % (gate, context_line(state)))
-                note = "approved " + gate
+                try:
+                    record_approval(project, state, gate, lane_arg, data, prompt)
+                except StoreError as exc:
+                    out = block(str(exc))
+                    note = "approve %s not recorded: %s" % (gate, exc)
+                else:
+                    out = add_context("The user approved %s. %s" % (gate, context_line(state)))
+                    note = "approved " + gate
     elif ARCHIVE_ATTEMPT_RE.match(prompt):
         if prompt != "/se archive":
             out = block("Not archived. The command is exactly: /se archive")
@@ -430,9 +689,14 @@ def handle_user_prompt_submit(data, project):
             out = block("There is no active run to archive.")
             note = "archive without run"
         else:
-            run_id = archive_run(project, state, data, prompt)
-            out = add_context("The user archived run %s. There is no active run now; wait for a new /se request." % run_id)
-            note = "archived " + run_id
+            try:
+                run_id = archive_run(project, state, data, prompt)
+            except StoreError as exc:
+                out = block(str(exc))
+                note = "archive not recorded: %s" % exc
+            else:
+                out = add_context("The user archived run %s. There is no active run now; wait for a new /se request." % run_id)
+                note = "archived " + run_id
     elif prompt == "/se":
         note = "bare /se, no state change"
     elif prompt.startswith("/se ") or prompt.startswith("/se\n"):
@@ -450,10 +714,15 @@ def handle_user_prompt_submit(data, project):
                     "state.json is unreadable."))
                 note = "run already active"
             else:
-                state = new_run(project, mode, request, data, prompt)
-                out = add_context("The hook created run %s for the request %r. %s" % (state["run_id"], request,
-                                                                                    context_line(state)))
-                note = "run created " + state["run_id"]
+                try:
+                    state = new_run(project, mode, request, data, prompt)
+                except StoreError as exc:
+                    out = block(str(exc))
+                    note = "run not created: %s" % exc
+                else:
+                    out = add_context("The hook created run %s for the request %r. %s" % (state["run_id"], request,
+                                                                                        context_line(state)))
+                    note = "run created " + state["run_id"]
 
     if out is None and exists and state:
         out = add_context(context_line(state))
@@ -711,8 +980,7 @@ def handle_stop(data, project):
         reason_active = "git is unavailable"
     else:
         try:
-            with open(baseline_path(project, sid), encoding="utf-8") as fh:
-                base = json.load(fh)
+            base = json.loads(read_text(baseline_path(project, sid)))
         except (OSError, ValueError):
             base = None
         if base is None or not base.get("available"):
@@ -728,18 +996,15 @@ def handle_stop(data, project):
         return None, "stop: evidence present"
     ensure_tmp(project)              # governed run: the counter lives in .se/tmp
     try:
-        with open(blocks_path(project, sid), encoding="utf-8") as fh:
-            count = int((fh.read() or "0").strip() or 0)
+        count = int((read_text(blocks_path(project, sid)) or "0").strip() or 0)
     except (OSError, ValueError):
         count = 0
     if count >= MAX_STOP_BLOCKS:
-        with open(blocks_path(project, sid), "w", encoding="utf-8") as fh:
-            fh.write("0")
+        write_text(blocks_path(project, sid), "0")
         return ({"systemMessage": "se_hook: the final message still lacks the terminal status and evidence block after %d "
                                   "reminders; letting this turn end anyway. (%s)" % (MAX_STOP_BLOCKS, "; ".join(problems))},
                 "stop: block cap reached, allowed with warning")
-    with open(blocks_path(project, sid), "w", encoding="utf-8") as fh:
-        fh.write(str(count + 1))
+    write_text(blocks_path(project, sid), str(count + 1))
     reason = ("This turn needs a completion report (%s). Problems: %s. End your final message with exactly one line "
               "'Terminal status: <%s>' and these five lines, each with a value: %s." % (
                   reason_active, "; ".join(problems), "|".join(STATUS_TOKENS), "; ".join(f + ":" for f in EVIDENCE_FIELDS)))
@@ -770,7 +1035,7 @@ def run(event, data, project=None):
             summary = ({k: (v[:160] if isinstance(v, str) else v) for k, v in tool_input.items()}
                        if isinstance(tool_input, dict) else None)
             append_line(log_path, {"ts": now_iso(), "event": event, "tool": data.get("tool_name"),
-                                   "prompt": data.get("prompt"), "input": summary, "note": note, "output": out})
+                                   "prompt": data.get("prompt"), "input": summary, "note": note, "output": out}, retry=False)
         except OSError:
             pass
     return out
