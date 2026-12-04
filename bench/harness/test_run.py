@@ -97,7 +97,7 @@ class BatchTests(unittest.TestCase):
         old = run.log
         run.log = self.quiet
         try:
-            return run.execute(cfg, runner=fake_runner(calls, fail_on), version_fn=lambda c: next(it))
+            return run.execute(cfg, runner=fake_runner(calls, fail_on), version_fn=lambda c: next(it), snapshot_fn=lambda: {})
         finally:
             run.log = old
 

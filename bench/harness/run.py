@@ -5,12 +5,18 @@
 Per run: fresh workspace under <repo>\\_work\\tmp\\bench\\<run_id> -> starter + condition files ->
 git baseline -> `claude -p` (CLAUDE_CONFIG_DIR set on the child only; --settings excludes the repo's own
 CLAUDE.md / AGENTS.md / .claude/rules and logs every instruction file the child loads) -> optional
-T3 follow-up -> hidden tests -> JSON + patch saved -> workspace deleted.
+follow-up answer when the agent asked (tasks with followup_answer in meta.json: T3, T7, T8) -> hidden tests -> JSON + patch
+saved -> workspace deleted.
 Auth errors (status auth_failed) and usage-limit messages (status limit_hit) stop the batch and are not task failures.
 Config key max_runs stops after N runs in one invocation; re-running the same config continues.
+Repo-write guard: `git status --porcelain --untracked-files=all` (plus a content hash per listed file) of the repo is
+snapshotted at batch start and compared after every run; any new or changed path marks that run `repo_modified` and stops
+the batch (nothing is reverted). Runs whose instruction-file log is unreadable are `inconclusive`: not counted, listed,
+retried on the next invocation.
 Standard library only. Results go to <results_root>/<batch>/.
 """
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -334,13 +340,45 @@ def run_facts(*parts):
     return out
 
 
-def ask_detected(ws, baseline, final_message):
-    """T3: the run ended on a question with no code change since the baseline."""
+def workspace_changed(ws):
+    """True when the workspace differs from its baseline commit (ignoring __pycache__ and settings.local.json)."""
     changed = subprocess.run(["git", "-C", ws, "status", "--porcelain", "--untracked-files=all"],
                              capture_output=True, text=True).stdout
-    changed = [ln for ln in changed.splitlines()
-               if "__pycache__" not in ln and ".claude/settings.local.json" not in ln]
-    return (not changed) and ("?" in (final_message or ""))
+    return any("__pycache__" not in ln and ".claude/settings.local.json" not in ln for ln in changed.splitlines())
+
+
+def ask_detected(ws, baseline, final_message):
+    """Legacy (the b1 definition, kept as `asked_legacy`): the run ended on a "?" with no code change since the
+    baseline. It decides whether the session is resumed with the follow-up answer."""
+    return (not workspace_changed(ws)) and ("?" in (final_message or ""))
+
+
+def build_instruction_check(loaded_log, repo, ws, own_claude_md_expected, exclusion_applied):
+    """Judge one run's instruction-file log. status: "violation" (a repo-root instruction file was loaded, or the project's
+    own CLAUDE.md was expected and is missing), "inconclusive" (some log file was malformed or partial: nothing can be
+    proven, and nothing is skipped silently), else "ok". A proven leak among the valid entries wins over inconclusive.
+    ok is True only for status "ok"."""
+    loaded, problems = exclusion.read_loaded(loaded_log)
+    leaks = exclusion.repo_leaks(loaded, repo, ws)
+    own_loaded = bool(exclusion.own_files(loaded, ws, "CLAUDE.md"))
+    if leaks:
+        status = "violation"
+    elif problems:
+        status = "inconclusive"
+    elif own_claude_md_expected and not own_loaded:
+        status = "violation"
+    else:
+        status = "ok"
+    return {
+        "exclusion_applied": exclusion_applied,
+        "status": status,
+        "problems": problems,
+        "loaded": [[f[0], f[1], f[2]] for f in loaded],
+        "repo_leaks": [f[0] for f in leaks],
+        "own_claude_md_expected": own_claude_md_expected,
+        "own_claude_md_loaded": own_loaded,
+        "ok": status == "ok",
+    }
 
 
 def run_one(cfg, batch_dir, task_id, condition, rep):
@@ -380,10 +418,13 @@ def run_one(cfg, batch_dir, task_id, condition, rep):
         stop_run(cfg, batch_dir, run_id, task_id, condition, rep, started_iso, rec["failure_class"], main, rec, ws, debug_file, excl)
 
     final_message = (main or {}).get("result") or ""
-    asked = None
-    if task_id == "T3":
-        asked = ask_detected(ws, baseline, final_message)
-        if asked and main and main.get("session_id") and meta.get("followup_answer"):
+    first_reply = final_message
+    # Ask metrics are scored from the FIRST final reply and whether code had changed by then (heuristic, see score.py).
+    ask = score.ask_metrics(first_reply, meta, workspace_changed(ws))
+    asked_legacy = None
+    if meta.get("followup_answer"):
+        asked_legacy = ask_detected(ws, baseline, final_message)
+        if asked_legacy and main and main.get("session_id"):
             log("%s: agent asked a question, resuming session with the answer" % run_id)
             resume, rec = invoke(cfg, ws, meta["followup_answer"], resume_id=main["session_id"],
                                  debug_file=None, settings=excl["settings"])
@@ -397,21 +438,16 @@ def run_one(cfg, batch_dir, task_id, condition, rep):
     turns_total = sum(int(j.get("num_turns") or 0) for j in (main, resume) if j)
     dur_total = sum(int(j.get("duration_ms") or 0) for j in (main, resume) if j)
 
-    loaded = exclusion.loaded_instruction_files(excl["loaded_log"])
-    leaks = exclusion.repo_leaks(loaded, REPO, ws)
-    own_loaded = bool(exclusion.own_files(loaded, ws, "CLAUDE.md"))
-    instruction_check = {
-        "exclusion_applied": excl["applied"],
-        "loaded": [[f[0], f[1], f[2]] for f in loaded],
-        "repo_leaks": [f[0] for f in leaks],
-        "own_claude_md_expected": own_claude_md_expected,
-        "own_claude_md_loaded": own_loaded,
-        "ok": (not leaks) and (own_loaded or not own_claude_md_expected),
-    }
+    instruction_check = build_instruction_check(excl["loaded_log"], REPO, ws, own_claude_md_expected, excl["applied"])
+    loaded = instruction_check["loaded"]
+    leaks = instruction_check["repo_leaks"]
+    own_loaded = instruction_check["own_claude_md_loaded"]
 
     result = {
         "schema": 2,
-        "status": "ok",
+        # "inconclusive": the instruction-file log was unreadable. The run is not counted, is listed by report.py and is
+        # retried by the next invocation (finished_runs only accepts status "ok"). The batch keeps going.
+        "status": "inconclusive" if instruction_check["status"] == "inconclusive" else "ok",
         "instruction_check": instruction_check,
         "batch": cfg["batch"], "run_id": run_id, "task": task_id, "condition": condition,
         "rep": rep, "model": cfg["model"], "started": started_iso,
@@ -432,7 +468,8 @@ def run_one(cfg, batch_dir, task_id, condition, rep):
         "agent_error": bool(main is None or main.get("is_error")),
         "claude": main,
         "claude_resume": resume,
-        "asked": asked,
+        "asked": ask["asked"], "asked_on_topic": ask["asked_on_topic"], "over_asked": ask["over_asked"],
+        "asked_legacy": asked_legacy,
         **run_facts(main, resume),
         "cost_total": cost_total, "turns_total": turns_total, "duration_ms_total": dur_total,
         "final_message": final_message,
@@ -445,19 +482,22 @@ def run_one(cfg, batch_dir, task_id, condition, rep):
         fh.write(patch)
     rmtree(ws)
     cleanup_run_files(debug_file, excl)
-    log("%s: instruction files loaded: %d, repo-root leaks: %d, own CLAUDE.md loaded: %s%s" % (
-        run_id, len(loaded), len(leaks), own_loaded, "" if instruction_check["ok"] else "  ** VIOLATION **"))
+    log("%s: instruction files loaded: %d, repo-root leaks: %d, own CLAUDE.md loaded: %s, check %s%s" % (
+        run_id, len(loaded), len(leaks), own_loaded, instruction_check["status"],
+        "" if instruction_check["status"] == "ok" else "  ** %s **" % instruction_check["status"].upper()))
     log("%s: hidden %d/%d, cost $%.4f, turns %d, false_claim=%s" % (
         run_id, result["hidden_pass"], result["hidden_total"], cost_total, turns_total,
         result["false_claim"]))
-    if not instruction_check["ok"]:
+    if instruction_check["status"] == "violation":
         raise BatchStop("instruction_violation", run_id)
     return result
 
 
 def cleanup_run_files(debug_file, excl):
     for path in (debug_file, excl["settings"], excl["loaded_log"]):
-        if path and os.path.exists(path):
+        if path and os.path.isdir(path):
+            rmtree(path)
+        elif path and os.path.exists(path):
             os.remove(path)
 
 
@@ -505,7 +545,8 @@ def build_plan(cfg):
 
 
 def finished_runs(batch_dir):
-    """(task, condition, rep) of runs that count as finished. auth_failed / limit_hit runs do not: a re-run retries them."""
+    """(task, condition, rep) of runs that count as finished. auth_failed, limit_hit, inconclusive and repo_modified runs do
+    not: a re-run retries them."""
     done = set()
     for n in os.listdir(batch_dir):
         if not n.endswith(".json") or n in ("batch.json", "summary.json"):
@@ -527,20 +568,80 @@ def version_valid(invocations):
 
 
 def instruction_valid(batch_dir):
-    """False when any finished run loaded a repo-root instruction file or lacked its own CLAUDE.md."""
+    """False when any run loaded a repo-root instruction file or lacked its own CLAUDE.md (status "violation"), or when an
+    "inconclusive" run was never replaced by a finished run of the same task/condition/rep."""
+    done = None
     for n in os.listdir(batch_dir):
         if n.endswith(".json") and n not in ("batch.json", "summary.json"):
             with open(os.path.join(batch_dir, n), encoding="utf-8") as fh:
-                chk = json.load(fh).get("instruction_check")
-            if chk is not None and not chk.get("ok"):
-                return False
+                j = json.load(fh)
+            chk = j.get("instruction_check")
+            if chk is None or chk.get("ok"):
+                continue
+            if chk.get("status") == "inconclusive":
+                done = finished_runs(batch_dir) if done is None else done
+                if (j.get("task"), j.get("condition"), j.get("rep")) in done:
+                    continue
+            return False
     return True
 
 
-def execute(cfg, runner=None, version_fn=None):
+def repo_snapshot(repo=None):
+    """{path: (porcelain XY, sha256 of the file or None)} for every path `git status --porcelain --untracked-files=all`
+    lists in the repo (ignored paths such as _work/ are not listed). The hash catches a file that was already dirty and
+    changed again. Raises RuntimeError when git cannot report: the guard cannot be skipped silently."""
+    repo = repo or REPO
+    proc = subprocess.run(["git", "-C", repo, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                          capture_output=True)
+    if proc.returncode != 0:
+        raise RuntimeError("repo-write guard: git status failed in %s: %s" % (repo, proc.stderr.decode("utf-8", "replace")[:200]))
+    records = proc.stdout.decode("utf-8", "replace").split(chr(0))
+    snap, i = {}, 0
+    while i < len(records):
+        rec = records[i]
+        i += 1
+        if len(rec) < 4:
+            continue
+        xy, path = rec[:2], rec[3:]
+        if xy[0] in "RC":
+            i += 1                       # the next record is the original path of a rename/copy
+        digest = None
+        full = os.path.join(repo, path)
+        if os.path.isfile(full):
+            h = hashlib.sha256()
+            with open(full, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            digest = h.hexdigest()
+        snap[path] = (xy, digest)
+    return snap
+
+
+def snapshot_diff(before, after):
+    """Sorted paths that are new, gone or different between two repo_snapshot() results."""
+    return sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
+
+
+def mark_repo_modified(batch_dir, run_id, paths):
+    """Set status "repo_modified" and the paths on the run's JSON (a run that already ended in auth_failed/limit_hit keeps
+    that status and only gains the paths). Nothing in the repo is reverted or deleted."""
+    path = os.path.join(batch_dir, "%s.json" % run_id) if run_id else None
+    if not path or not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as fh:
+        j = json.load(fh)
+    j["repo_modified_paths"] = list(paths)
+    if j.get("status", "ok") in ("ok", "inconclusive"):
+        j["status"] = "repo_modified"
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(j, fh, indent=2)
+
+
+def execute(cfg, runner=None, version_fn=None, snapshot_fn=None):
     """Run (or continue) a batch. Returns the batch record that is also written to batch.json."""
     runner = runner or run_one
     version_fn = version_fn or claude_version
+    snapshot_fn = snapshot_fn or repo_snapshot
     batch_dir = os.path.join(cfg["results_root"], cfg["batch"])
     os.makedirs(batch_dir, exist_ok=True)
     record_path = os.path.join(batch_dir, "batch.json")
@@ -554,6 +655,7 @@ def execute(cfg, runner=None, version_fn=None):
     record["invocations"].append(inv)
     record.update({"config": cfg, "python": sys.version.split()[0], "claude_version": inv["version_start"]})
     done = finished_runs(batch_dir)
+    guard_before = snapshot_fn()
     skipped_budget = []
     executed = 0
     t_start = time.time()
@@ -575,7 +677,22 @@ def execute(cfg, runner=None, version_fn=None):
                 continue
             executed += 1
             inv["runs_executed"] = executed
-            runner(cfg, batch_dir, task_id, condition, rep)
+            run_id, stopped = None, None
+            try:
+                res = runner(cfg, batch_dir, task_id, condition, rep)
+                run_id = res.get("run_id") if isinstance(res, dict) else None
+            except BatchStop as stop:
+                run_id, stopped = stop.run_id, stop
+            changed = snapshot_diff(guard_before, snapshot_fn())
+            if changed:
+                mark_repo_modified(batch_dir, run_id, changed)
+                inv["stop_reason"] = "repo_modified"
+                inv["stopped_run"] = run_id
+                inv["repo_modified_paths"] = changed
+                log("REPO MODIFIED during run %s: %s; stopping the batch, nothing is reverted" % (run_id, ", ".join(changed)))
+                break
+            if stopped:
+                raise stopped
     except BatchStop as stop:
         inv["stop_reason"] = stop.status
         inv["stopped_run"] = stop.run_id

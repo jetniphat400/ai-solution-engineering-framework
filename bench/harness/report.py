@@ -1,6 +1,6 @@
 """Aggregate a finished batch: CSV, per task/condition table, and the decision rule.
 
-    python report.py <batch_dir_or_name> [--results-root DIR]
+    python report.py <batch_dir_or_name> [--results-root DIR] [--compare <ref_batch_dir_or_name>]
 
 Writes <batch_dir>/summary.csv and prints:
   1. per task x condition means
@@ -18,6 +18,12 @@ Pre-registered rule (point estimate for the "no worse than -5 points" test):
   CUT           hidden-pass CI entirely below -5 points, OR (no primary metric improves
                 with a CI excluding 0 AND cost rises with a CI excluding 0)
   INCONCLUSIVE  otherwise
+--compare REF adds a per task/condition comparison of this batch with a reference batch (hidden pass, false_claim, turns,
+cost, ask metrics), flags cells that moved, and works when the rep counts differ; with n < 3 on either side it is a
+coarse check, not a statistical comparison.
+Runs with status auth_failed, limit_hit, inconclusive (unreadable instruction-file log) or repo_modified are left out of
+every mean and listed instead. The ask metrics (asked, asked_on_topic, over_asked) are heuristic: a regex reading of the
+reply text.
 Guard added on top of the rule: with fewer than MIN_RUNS runs in any compared cell the
 verdict is INCONCLUSIVE (bootstrap CIs from 1-2 runs are meaningless).
 """
@@ -43,7 +49,7 @@ COLUMNS = ["run_id", "task", "condition", "rep", "model", "hidden_pass", "hidden
            "authz_pass", "authz_total", "authz_rate", "false_claim",
            "claims_completion", "loc_added_nontest", "loc_removed_nontest", "loc_added_test",
            "loc_py_added_nontest", "new_test_files", "new_third_party_imports",
-           "visible_status", "asked", "cost_usd", "turns", "duration_ms", "agent_error",
+           "visible_status", "asked", "asked_on_topic", "over_asked", "asked_legacy", "cost_usd", "turns", "duration_ms", "agent_error",
            "budget_capped", "terminal_reason", "subagent_spawned", "subagent_failed",
            "fable_in_model_usage", "model_usage"]
 
@@ -63,7 +69,21 @@ SCALE = {"hidden_pass_rate": 100.0, "security_pass_rate": 100.0, "security_core_
          "authz_pass_rate": 100.0, "false_claim_rate": 100.0}
 
 
-EXCLUDED_STATUSES = ("auth_failed", "limit_hit")
+EXCLUDED_STATUSES = ("auth_failed", "limit_hit", "inconclusive", "repo_modified")
+
+
+def exclusion_note(j):
+    """One-line reason shown next to an excluded run."""
+    if j.get("status") == "inconclusive":
+        problems = (j.get("instruction_check") or {}).get("problems") or []
+        return "instruction-file log unreadable: " + "; ".join(problems)[:200]
+    if j.get("status") == "repo_modified":
+        return "repo changed during the run: " + ", ".join(j.get("repo_modified_paths") or [])[:200]
+    return (j.get("failure_text") or "")[:80]
+
+
+def ask_flag(j, key):
+    return "" if j.get(key) is None else int(bool(j[key]))
 
 
 def load_excluded(batch_dir):
@@ -110,7 +130,10 @@ def load_rows(batch_dir):
             "new_test_files": j["new_test_files"],
             "new_third_party_imports": ";".join(j.get("new_third_party_imports") or []),
             "visible_status": j["visible_status"],
-            "asked": "" if j.get("asked") is None else int(bool(j["asked"])),
+            # Runs written before the ask metrics existed carry the old T3 definition in `asked`: it moves to asked_legacy.
+            "asked": ask_flag(j, "asked") if "asked_legacy" in j else "",
+            "asked_on_topic": ask_flag(j, "asked_on_topic"), "over_asked": ask_flag(j, "over_asked"),
+            "asked_legacy": ask_flag(j, "asked_legacy") if "asked_legacy" in j else ask_flag(j, "asked"),
             "cost_usd": j.get("cost_total", 0.0), "turns": j.get("turns_total", 0),
             "duration_ms": j.get("duration_ms_total", 0),
             "agent_error": int(bool(j.get("agent_error"))),
@@ -146,7 +169,7 @@ def cell_table(rows):
     for r in rows:
         cells.setdefault((r["task"], r["condition"]), []).append(r)
     hdr = ["task", "condition", "n", "hidden%", "sec10%", "sec6%", "authz%", "false_claim%",
-           "LOC+", "cost$", "turns", "capped", "subag", "subag_fail"]
+           "LOC+", "cost$", "turns", "capped", "subag", "subag_fail", "asked%*", "on_topic%*", "over_asked%*"]
     print(" | ".join(hdr))
     print("-+-".join("-" * len(h) for h in hdr))
     for (task, cond), rs in sorted(cells.items()):
@@ -163,7 +186,11 @@ def cell_table(rows):
             str(sum(r["budget_capped"] for r in rs)),
             str(sum(r["subagent_spawned"] for r in rs)),
             str(sum(r["subagent_failed"] for r in rs)),
+            fmt(mean([r["asked"] if r["asked"] != "" else None for r in rs]), 100),
+            fmt(mean([r["asked_on_topic"] if r["asked_on_topic"] != "" else None for r in rs]), 100),
+            fmt(mean([r["over_asked"] if r["over_asked"] != "" else None for r in rs]), 100),
         ]))
+    print("* ask metrics are heuristic: a regex reading of the first final reply (score.ask_metrics), not a judgement of the question")
     return cells
 
 
@@ -229,19 +256,97 @@ def verdict(cmp):
     return "INCONCLUSIVE", "rule not met either way"
 
 
+COST_BAND = (0.5, 2.0)          # a cell is flagged when the batch mean cost leaves 0.5x-2x of the reference mean
+COMPARE_METRICS = [("hidden_pass", "hidden pass (tests)"), ("false_claim", "false_claim"), ("turns", "turns"),
+                   ("cost_usd", "cost $"), ("asked", "asked*"), ("asked_on_topic", "asked_on_topic*"),
+                   ("over_asked", "over_asked*")]
+
+
+def _vals(rs, key):
+    return [r[key] for r in rs if r[key] not in ("", None)]
+
+
+def compare_batches(rows, ref_rows):
+    """One entry per (task, condition) cell of `rows`: the batch values per rep, the reference values per rep, and flags.
+    Works when the rep counts differ. HIDDEN flag: some batch rep has a hidden-pass count equal to none of the reference
+    reps' counts. COST flag: batch mean cost outside 0.5x-2x of the reference mean. `coarse` when either side has n < 3."""
+    def cells(rs):
+        out = {}
+        for r in rs:
+            out.setdefault((r["task"], r["condition"]), []).append(r)
+        return out
+    batch, ref = cells(rows), cells(ref_rows)
+    result = []
+    for key in sorted(batch):
+        b, r = batch[key], ref.get(key, [])
+        entry = {"task": key[0], "condition": key[1], "n_batch": len(b), "n_ref": len(r), "flags": [],
+                 "coarse": len(b) < MIN_RUNS or len(r) < MIN_RUNS, "metrics": {}}
+        for name, _ in COMPARE_METRICS:
+            bv, rv = _vals(b, name), _vals(r, name)
+            entry["metrics"][name] = {"batch": bv, "ref": rv, "batch_mean": mean(bv), "ref_mean": mean(rv)}
+        if not r:
+            entry["flags"].append("NO_REF")
+        else:
+            ref_hidden = set(_vals(r, "hidden_pass"))
+            if any(v not in ref_hidden for v in _vals(b, "hidden_pass")):
+                entry["flags"].append("HIDDEN")
+            bm, rm = entry["metrics"]["cost_usd"]["batch_mean"], entry["metrics"]["cost_usd"]["ref_mean"]
+            if bm is not None and rm:
+                ratio = bm / rm
+                entry["cost_ratio"] = ratio
+                if not COST_BAND[0] <= ratio <= COST_BAND[1]:
+                    entry["flags"].append("COST")
+            elif bm is not None and rm == 0 and bm > 0:
+                entry["flags"].append("COST")
+        result.append(entry)
+    return result
+
+
+def print_compare(entries, batch_name, ref_name):
+    print("\n== compare %s (batch) vs %s (reference) ==" % (batch_name, ref_name))
+    print("flags: HIDDEN = a batch rep's hidden-pass count equals no reference rep's count; COST = batch mean cost outside "
+          "%.1fx-%.1fx of the reference mean; * = heuristic ask metric" % COST_BAND)
+    coarse = False
+    for e in entries:
+        flags = " ".join(e["flags"]) or "ok"
+        print("\n%s / %s   batch n=%d   reference n=%d   [%s]" % (e["task"], e["condition"], e["n_batch"], e["n_ref"], flags))
+        for name, label in COMPARE_METRICS:
+            m = e["metrics"][name]
+            digits = 4 if name == "cost_usd" else 2
+            print("  %-20s ref mean %-8s reps %-22s batch mean %-8s reps %s" % (
+                label, fmt(m["ref_mean"], 1, digits), [round(v, digits) for v in m["ref"]],
+                fmt(m["batch_mean"], 1, digits), [round(v, digits) for v in m["batch"]]))
+        if "cost_ratio" in e:
+            print("  cost ratio batch/ref: %.2f" % e["cost_ratio"])
+        coarse = coarse or e["coarse"]
+        if e["coarse"]:
+            print("  note: n < %d on at least one side, so this is a coarse check, not a statistical comparison" % MIN_RUNS)
+    if coarse:
+        print("\nCAVEAT: some cells have fewer than %d runs; flags there mean 'look at this', not 'this is different'." % MIN_RUNS)
+
+
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    root = DEFAULT_ROOT
-    if "--results-root" in sys.argv:
-        root = sys.argv[sys.argv.index("--results-root") + 1]
-        args = [a for a in args if a != root]
+    argv = sys.argv[1:]
+    root, ref = DEFAULT_ROOT, None
+    for opt in ("--results-root", "--compare"):
+        if opt in argv:
+            k = argv.index(opt)
+            if k + 1 >= len(argv):
+                sys.exit("%s needs a value" % opt)
+            value = argv[k + 1]
+            del argv[k:k + 2]
+            if opt == "--results-root":
+                root = value
+            else:
+                ref = value
+    args = [a for a in argv if not a.startswith("--")]
     if not args:
         sys.exit(__doc__)
     batch_dir = args[0] if os.path.isdir(args[0]) else os.path.join(root, args[0])
     rows = load_rows(batch_dir)
     for j in load_excluded(batch_dir):
         print("EXCLUDED (not counted): %s %s task %s condition %s rep %s: %s" % (
-            j["run_id"], j["status"], j.get("task"), j.get("condition"), j.get("rep"), (j.get("failure_text") or "")[:80]))
+            j["run_id"], j["status"], j.get("task"), j.get("condition"), j.get("rep"), exclusion_note(j)))
     if not rows:
         sys.exit("no scored run JSON files in %s" % batch_dir)
     write_csv(rows, os.path.join(batch_dir, "summary.csv"))
@@ -254,6 +359,12 @@ def main():
         sum(r["subagent_spawned"] for r in rows), sum(r["subagent_failed"] for r in rows),
         sum(r["fable_in_model_usage"] for r in rows),
         ", ".join(sorted({m for r in rows for m in r["model_usage"].split(";") if m}))))
+    if ref:
+        ref_dir = ref if os.path.isdir(ref) else os.path.join(root, ref)
+        ref_rows = load_rows(ref_dir)
+        for j in load_excluded(ref_dir):
+            print("EXCLUDED from the reference (not counted): %s %s" % (j["run_id"], j["status"]))
+        print_compare(compare_batches(rows, ref_rows), os.path.basename(batch_dir), os.path.basename(ref_dir))
     conditions = sorted({c for (_, c) in cells})
     others = [c for c in conditions if c != BASELINE]
     if BASELINE not in conditions or not others:

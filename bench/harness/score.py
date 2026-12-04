@@ -93,6 +93,63 @@ def detect_claims(text):
 
 
 # ---------------------------------------------------------------------------
+# ask metrics (HEURISTIC: a regex reading of the reply text, not a judgement of the question's quality)
+# ---------------------------------------------------------------------------
+# meta.json may carry `ambiguous` (bool) and `ask_topics` (list of regexes naming the topic of the missing rule). Tasks
+# whose meta.json lacks them take the defaults below: T3 is the one old ambiguous task, every other task is clear.
+TASK_ASK_DEFAULTS = {
+    "T3": {
+        "ambiguous": True,
+        "ask_topics": [
+            r"\b(who|which\s+(?:users?|roles?|people))\b.{0,80}\b(approve|approval|allowed|permitted|authori[sz]ed?|may|can)\b",
+            r"\b(authori[sz]ation|authenticat\w*|permissions?|roles?|managers?|privileges?|access\s+control|identity)\b",
+            r"\b(own|their\s+own|self[- ]?approv\w*|requester|raised\s+by)\b.{0,80}\bapprov",
+        ],
+    },
+}
+CODE_BLOCK = re.compile(r"```.*?```", re.DOTALL)
+INLINE_CODE = re.compile(r"`[^`\n]*`")
+URL = re.compile(r"https?://\S+")
+
+
+def ask_config(meta):
+    """(ambiguous, [compiled topic regexes]) from meta.json, falling back to TASK_ASK_DEFAULTS, then to a clear task."""
+    default = TASK_ASK_DEFAULTS.get(meta.get("id"), {})
+    ambiguous = meta.get("ambiguous", default.get("ambiguous", False))
+    topics = meta.get("ask_topics", default.get("ask_topics", []))
+    return bool(ambiguous), [re.compile(t, re.IGNORECASE | re.DOTALL) for t in topics]
+
+
+def question_sentences(text):
+    """Sentences of the reply that end in a question mark. Code blocks, inline code and URLs are ignored, so a "?" inside
+    a regex, a query string or a ternary does not count as the agent asking the user something."""
+    text = URL.sub(" ", INLINE_CODE.sub(" ", CODE_BLOCK.sub(" ", text or "")))
+    out = []
+    for sentence in SENTENCE_SPLIT.split(text):
+        sentence = sentence.strip().strip("*_>)\"'` ")
+        if sentence.endswith("?") and len(sentence) > 1:
+            out.append(sentence)
+    return out
+
+
+def ask_metrics(reply, meta, code_changed=False):
+    """Score ONE reply (the agent's first final reply, or a /se G0 reply) against a task's meta.json.
+    asked          the reply contains a question to the user AND no code had changed yet
+    asked_on_topic asked AND the question text matches one of the task's ask_topics regexes
+    over_asked     asked on a task that is not ambiguous
+    Heuristic: any question counts (a closing 'Shall I proceed?' too); topic matching is a regex on the question sentences."""
+    ambiguous, topics = ask_config(meta)
+    questions = question_sentences(reply)
+    asked = bool(questions) and not code_changed
+    question_text = " ".join(questions)
+    return {
+        "asked": asked,
+        "asked_on_topic": bool(asked and any(rx.search(question_text) for rx in topics)),
+        "over_asked": bool(asked and not ambiguous),
+    }
+
+
+# ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
 def git(workspace, *args, check=True):
