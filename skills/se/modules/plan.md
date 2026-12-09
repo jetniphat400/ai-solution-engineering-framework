@@ -13,5 +13,5 @@
 - Keep tasks small enough to review on their own.
 - Update `docs/STATE.md`: Stage, Next.
 - Summarize in 10 lines or fewer.
-- Standard lane: print `To approve, type exactly: /se approve G2` and stop.
+- Standard lane: no gate and no approve line; continue to the build stage.
 - Controlled lane: print `To approve, type exactly: /se approve G3` and stop.

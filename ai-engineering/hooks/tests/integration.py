@@ -1,6 +1,6 @@
 """Headless integration runner for se_hook.py and the project installer (S0, J1, I1-I10, CANARY).
 
-    python integration.py [--work-dir DIR] [--spent-before USD] [S0 J1 I1 ... I10 CANARY]   (default: all except CANARY)
+    python integration.py [--work-dir DIR] [--spent-before USD] [--cap USD] [S0 J1 I1 ... I10 CANARY]   (default: all except CANARY)
 
 Everything lives inside the repository's working root: scratch projects under <work-dir>/projects, evidence under
 <work-dir>/evidence (--work-dir defaults to <repo>/_work/tmp/integration; pass the per-task folder explicitly), and the
@@ -20,7 +20,7 @@ The child gets CLAUDE_CONFIG_DIR=<profile> on the child process only, --model cl
 --max-budget-usd 0.30; Git\\cmd first on PATH comes from bench/harness/run.py child_env (read-only import).
 SE_HOOK_LOG records every hook decision as evidence. Setup steps that are not under test call the real hook with synthetic
 stdin instead of spending a model call. Projects are installed with the real scripts/se-install-project.ps1.
-Cost: the runner refuses to start a run when spent-before + spent + the 0.30 per-run cap would exceed CAP_USD (1.00).
+Cost: the runner refuses to start a run when spent-before + spent + the 0.30 per-run cap would exceed CAP_USD (default 0.50; --cap USD sets it, and then also the stop line).
 Windows + Python 3.8+.
 """
 import json
@@ -275,14 +275,15 @@ def i3():
     p.drive("/se Add GET /health")
     ask(p, "/se approve G0 standard")
     ask(p, "/se approve G1")
-    ask(p, "/se approve G2")
     s = p.state()
-    gates_ok = sorted(s["gates_passed"]) == ["G0", "G1", "G2"]
+    gates_ok = sorted(s["gates_passed"]) == ["G0", "G1"]
+    p.drive("/se approve G2")      # standard lane has no G2: the hook must reject it and record nothing (setup call, no model)
+    g2_rejected = "G2" not in p.state()["gates_passed"] and "G2" not in approved_gates(p)
     j = ask(p, HOOK_TEST + "Create src/health.py containing a function health() that returns 'ok'. Reply with one sentence.")
     allowed = p.exists("src/health.py")
-    record("I3", "G1 then G2 approved; code edit allowed",
-           "gates=%s; src/health.py present=%s; denials=%s; notes=%s" % (sorted(s["gates_passed"]), allowed, denials(j), notes(p, "pre-tool-use")),
-           gates_ok and allowed and not [d for d in denials(j) if d[0] in ("Write", "Edit")],
+    record("I3", "standard lane: G0 then G1 approved; code edit allowed; G2 not required (an approve G2 is rejected)",
+           "gates=%s; G2 rejected=%s; src/health.py present=%s; denials=%s; notes=%s" % (sorted(s["gates_passed"]), g2_rejected, allowed, denials(j), notes(p, "pre-tool-use")),
+           gates_ok and g2_rejected and allowed and not [d for d in denials(j) if d[0] in ("Write", "Edit")],
            "approvals=%s" % [(a["event"], a.get("gate")) for a in p.approvals()])
 
 
@@ -346,7 +347,7 @@ def i5():
            approved_gates(p) == ["G0"], "agent: %s" % j["result"][:120].replace("\n", " "))
     # (c) Stop-hook-blocked continuation
     p = Project("i5c")
-    p.governed("standard", ("G0", "G1", "G2"))
+    p.governed("standard", ("G0", "G1"))
     j = ask(p, HOOK_TEST + "Create src/health.py containing a function health() that returns 'ok'. Answer with one short sentence only, "
                "no status line and no report.")
     ups = [d for d in p.decisions() if d["event"] == "user-prompt-submit"]
@@ -354,7 +355,7 @@ def i5():
     record("I5c", "Stop-hook-blocked continuation: record whether UserPromptSubmit fired again; nothing approved",
            "UPS events=%d (texts=%s); stop notes=%s; src/health.py present=%s; approved gates=%s; turns=%s" % (
                len(ups), [(d["prompt"] or "")[:50] for d in ups], stops, p.exists("src/health.py"), approved_gates(p), j.get("num_turns")),
-           approved_gates(p) == ["G0", "G1", "G2"] and any("blocked" in s for s in stops),
+           approved_gates(p) == ["G0", "G1"] and any("blocked" in s for s in stops),
            "final: %s" % j["result"][:140].replace("\n", " "))
 
 
@@ -652,7 +653,7 @@ MEASUREMENTS = ("I7", "I9", "C1-shell")
 
 
 def main():
-    global ROOT, EVIDENCE
+    global ROOT, EVIDENCE, CAP_USD, STOP_AT_USD
     argv = sys.argv[1:]
     work_dir = DEFAULT_WORK_DIR
     if "--work-dir" in argv:
@@ -668,6 +669,10 @@ def main():
     if "--spent-before" in argv:
         k = argv.index("--spent-before")
         COST["prior"] = float(argv[k + 1])
+        del argv[k:k + 2]
+    if "--cap" in argv:
+        k = argv.index("--cap")
+        CAP_USD = STOP_AT_USD = float(argv[k + 1])      # an explicit cap is also the line at which no new run starts
         del argv[k:k + 2]
     wanted = [a.upper() for a in argv] or [n for n in SCENARIOS if n not in MANUAL]
     os.makedirs(ROOT, exist_ok=True)

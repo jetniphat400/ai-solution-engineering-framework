@@ -9,6 +9,5 @@
 - Add threat notes to `docs/PLAN.md`, sized to the ASVS level in SPEC (L1 short list, L3 full review).
 - For each new screen, list these states: empty, loading, error, partial, ideal.
 - Do not start code or tests.
-- Standard lane: print no approve line here; continue straight to the plan stage and stop at G2 there.
-- Controlled lane: stop at G2 for design, then write the plan for G3.
-- Controlled lane only: print the approve line and stop.
+- Standard lane: no gate and no approve line; continue straight to the plan stage.
+- Controlled lane: print `To approve, type exactly: /se approve G2` and stop; the plan then goes to G3.

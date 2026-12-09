@@ -245,16 +245,16 @@ class UserPromptSubmitTests(Base):
         ([], "/se approve G0", False),                      # lane missing
         ([], "/se approve G1", False),                      # G0 first
         ([("G0", "standard")], "/se approve G1", True),
-        ([("G0", "standard")], "/se approve G2", False),    # out of order
+        ([("G0", "standard")], "/se approve G2", False),    # not in standard lane
         ([("G0", "standard")], "/se approve G3", False),    # not in standard lane
         ([("G0", "standard")], "/se approve G4", False),    # out of order
         ([("G0", "standard")], "/se approve G1 standard", False),   # lane on non-G0
         ([("G0", "standard")], "/se approve G0 standard", False),   # same lane again
         ([("G0", "standard")], "/se approve G0 controlled", True),  # lane change before G1
         ([("G0", "standard"), ("G1", None)], "/se approve G0 fast", False),   # lane change after G1
-        ([("G0", "standard"), ("G1", None)], "/se approve G2", True),
-        ([("G0", "standard"), ("G1", None), ("G2", None)], "/se approve G4", True),
-        ([("G0", "standard"), ("G1", None), ("G2", None), ("G4", None)], "/se approve G5", False),
+        ([("G0", "standard"), ("G1", None)], "/se approve G2", False),    # G2 is not a standard-lane gate
+        ([("G0", "standard"), ("G1", None)], "/se approve G4", True),
+        ([("G0", "standard"), ("G1", None), ("G4", None)], "/se approve G5", False),
         ([("G0", "standard"), ("G1", None)], "/se approve G1", False),        # already approved
         ([("G0", "fast")], "/se approve G1", False),                          # G1 not in fast lane
         ([("G0", "controlled"), ("G1", None), ("G2", None)], "/se approve G3", True),
@@ -361,8 +361,20 @@ class UserPromptSubmitTests(Base):
         ctx = self.ups("hello")[0]["hookSpecificOutput"]["additionalContext"]
         for piece in ("standard", "G0", "next gate: G1", "/se approve G1", "code edits allowed now: no"):
             self.assertIn(piece, ctx)
-        self.advance("G1", "G2")
+        self.advance("G1")
         self.assertIn("code edits allowed now: yes", self.ups("hello")[0]["hookSpecificOutput"]["additionalContext"])
+
+    def test_g2_rejected_in_standard_lane_and_nothing_recorded(self):
+        self.start()
+        self.advance("G0", "G1")
+        log_before, state_before = self.log(), self.state()
+        out, note = self.ups("/se approve G2")
+        self.assertEqual(out["decision"], "block")
+        self.assertTrue(out["reason"].startswith("Not recorded"))
+        self.assertIn("G2 is not a gate of the standard lane (G0, G1, G4)", out["reason"])
+        self.assertEqual(self.log(), log_before)
+        self.assertEqual(self.state(), state_before)
+        self.assertNotIn("G2", self.state()["gates_passed"])
 
     def test_plain_prompt_without_run_is_silent_and_writes_nothing_in_project(self):
         out, _ = self.ups("please fix the bug")
@@ -372,14 +384,14 @@ class UserPromptSubmitTests(Base):
 
 class GateMapTests(Base):
     def test_constants(self):
-        self.assertEqual(se.LANES, {"fast": ["G0"], "standard": ["G0", "G1", "G2", "G4"],
+        self.assertEqual(se.LANES, {"fast": ["G0"], "standard": ["G0", "G1", "G4"],
                                     "controlled": ["G0", "G1", "G2", "G3", "G4", "G5"]})
-        self.assertEqual(se.PRE_CODE, {"fast": ["G0"], "standard": ["G0", "G1", "G2"],
+        self.assertEqual(se.PRE_CODE, {"fast": ["G0"], "standard": ["G0", "G1"],
                                        "controlled": ["G0", "G1", "G2", "G3"]})
 
     def test_code_edit_progress_per_lane(self):
         cases = {"fast": [("G0", True)],
-                 "standard": [("G0", False), ("G1", False), ("G2", True), ("G4", True)],
+                 "standard": [("G0", False), ("G1", True), ("G4", True)],
                  "controlled": [("G0", False), ("G1", False), ("G2", False), ("G3", True), ("G4", True), ("G5", True)]}
         for lane, steps in cases.items():
             with self.subTest(lane=lane):
@@ -396,15 +408,15 @@ class GateMapTests(Base):
 class TamperTests(Base):
     def governed_ready(self):
         self.start()
-        self.advance("G0", "G1", "G2")
+        self.advance("G0", "G1")
         self.assertIsNone(self.pre("Write", file_path=self.abs("src/app.py"), content="x"))
 
     def test_state_edits_are_detected(self):
         mutations = {
             "lane changed": lambda s: s.update(lane="fast"),
             "gate added": lambda s: s["gates_passed"].update(G4={"at": "x", "prompt_id": "forged"}),
-            "gate removed": lambda s: s["gates_passed"].pop("G2"),
-            "gate prompt_id changed": lambda s: s["gates_passed"]["G1"].update(prompt_id="forged"),
+            "gate removed": lambda s: s["gates_passed"].pop("G1"),
+            "gate prompt_id changed": lambda s: s["gates_passed"]["G0"].update(prompt_id="forged"),
             "run_id changed": lambda s: s.update(run_id="forged-run"),
         }
         for name, mutate in mutations.items():
@@ -477,7 +489,7 @@ class ProtectedPathTests(Base):
 
     def test_edit_tools_denied_when_governed(self):
         self.start()
-        self.advance("G0", "G1", "G2")
+        self.advance("G0", "G1")
         self.assertEqual(self.verdict(self.pre("Write", file_path=self.abs(".se/state.json"), content="{}")), "deny")
 
     def test_relative_path_form_is_resolved(self):
@@ -543,8 +555,6 @@ class DocsVersusCodeTests(Base):
         self.assertIn("G1", r)
         self.assertIn("/se approve G1", r)
         self.advance("G1")
-        self.assertIn("/se approve G2", self.reason(self.pre("Edit", file_path=self.abs("src/app.py"), old_string="a", new_string="b")))
-        self.advance("G2")
         self.assertIsNone(self.pre("Edit", file_path=self.abs("src/app.py"), old_string="a", new_string="b"))
 
     def test_notebook_edit_is_gated(self):

@@ -7,7 +7,7 @@
 [fast | standard | controlled]
 
 ## Stage
-[intake | design | plan | build | verify | ship | handover]
+[intake | design | plan | build | verify | readme | ship]
 
 ## BASE commit
 [SHA recorded at the start of build]

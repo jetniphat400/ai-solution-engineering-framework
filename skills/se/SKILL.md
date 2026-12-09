@@ -22,13 +22,14 @@ disable-model-invocation: true
 | Stage | fast | standard | controlled |
 |---|---|---|---|
 | intake (after maintain, for /se maintain) | G0 | G0, then G1 | G0, then G1 |
-| design | none | G2 with the plan | G2 |
-| plan | none | G2 | G3 |
-| build, verify | none | no gate | no gate |
+| design | none | no gate | G2 |
+| plan | none | no gate | G3 |
+| build | none | no gate | no gate |
+| verify | none | no gate | no gate |
+| readme | none | no gate, before ship | G5, after ship |
 | ship | none | G4 | G4 |
-| handover | none | `/se archive` | G5 |
 
-Fast lane stops at G0. G4 is a lane gate. In the controlled lane it is approved even when nothing is deployed (with a "nothing deployed" summary). In the standard lane, if nothing is deployed, skip the G4 approve line, run handover, then `/se archive` (see ship module).
+Fast lane stops at G0. Standard lane has three human checks: G0 (intent, lane, answers), G1 (SPEC) and G4 (final verification); design and plan run after G1 with no gate. G4 is always required before the run is closed, deployed or not; deploy or migrate only after G4 and only if the user asked. The G4 one-page evidence package is specified in the verify module. Standard lane closes with `/se archive` after G4.
 
 ## G0 contract
 - Restate the request in 1 to 3 lines.
@@ -40,7 +41,7 @@ Fast lane stops at G0. G4 is a lane gate. In the controlled lane it is approved 
 - Later gates carry no lane: `/se approve G<n>`.
 
 ## Modules
-`intake`, `design`, `plan`, `build`, `verify`, `ship`, `handover`, `maintain`. Load one at a time.
+`intake`, `design`, `plan`, `build`, `verify`, `ship`, `readme`, `maintain`. Load one at a time.
 
 ## Subagents
 Never set `model` on a subagent; the hook sets it.

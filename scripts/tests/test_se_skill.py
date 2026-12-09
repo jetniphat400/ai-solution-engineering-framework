@@ -18,7 +18,7 @@ SKILL = os.path.join(SKILL_DIR, "SKILL.md")
 MODULES = os.path.join(SKILL_DIR, "modules")
 TEMPLATE = os.path.join(REPO, "templates", "project")
 CHECK = os.path.join(SCRIPTS, "se-check-context.py")
-STAGES = ("intake", "design", "plan", "build", "verify", "ship", "handover", "maintain")
+STAGES = ("intake", "design", "plan", "build", "verify", "ship", "readme", "maintain")
 STATUSES = ("DONE_VERIFIED", "CONDITIONAL_PASS", "REPLAN_REQUIRED", "REQUIREMENT_AMBIGUOUS", "SECURITY_BLOCKED",
             "ENVIRONMENT_UNAVAILABLE", "NEEDS_HUMAN")
 sys.dont_write_bytecode = True
@@ -211,17 +211,50 @@ class TemplateTests(unittest.TestCase):
 
 
 class ConsistencyTests(unittest.TestCase):
-    def test_standard_nothing_deployed_path_agrees(self):
+    def test_standard_lane_gates_are_g0_g1_g4(self):
+        hook = load_hook()
+        self.assertEqual(hook.LANES["standard"], ["G0", "G1", "G4"])
+        self.assertEqual(hook.PRE_CODE["standard"], ["G0", "G1"])
         skill = read(SKILL)
+        rows = {m.group(1): [c.strip() for c in m.group(2).split("|")] for m in
+                re.finditer(r"(?m)^\| (\w+(?:, \w+)?) \| (.+) \|$", skill.split("## Stages and gates", 1)[1].split("##", 1)[0])}
+        for stage in ("design", "plan", "build", "verify"):
+            self.assertTrue(rows[stage][1].startswith("no gate"), stage)
+        self.assertEqual(rows["ship"][1], "G4")
+        self.assertEqual(rows["design"][2], "G2")
+        self.assertEqual(rows["plan"][2], "G3")
+        self.assertEqual(rows["ship"][2], "G4")
+        self.assertTrue(rows["readme"][2].startswith("G5"))
+        self.assertIn("G4 is always required", skill)
+        self.assertIn("verify module", skill)
+
+    def test_no_standard_lane_g2_or_archive_without_g4(self):
+        for name in ("design.md", "plan.md", "ship.md", "verify.md", "readme.md"):
+            for line in read(os.path.join(MODULES, name)).splitlines():
+                if "tandard" in line:
+                    self.assertNotIn("G2", line, name + ": " + line)
+                    self.assertNotIn("G3", line, name + ": " + line)
         ship = read(os.path.join(MODULES, "ship.md"))
-        s_line = next(l for l in skill.splitlines() if l.startswith("Fast lane stops at G0"))
-        h_line = next(l for l in ship.splitlines() if l.startswith("- Standard lane, nothing deployed"))
-        for line in (s_line, h_line):
-            self.assertIn("/se archive", line)
-            self.assertNotIn("/se approve G4", line)
-        self.assertIn("skip the G4 approve line", s_line)
-        self.assertIn("Do not ask them to approve G4", h_line)
-        self.assertIn("controlled", s_line.lower())
+        self.assertNotIn("Do not ask them to approve G4", ship)
+        self.assertIn("G4 is always required", ship)
+        self.assertIn("/se approve G4", ship)
+
+    def test_g4_evidence_package_is_specified_in_verify_only(self):
+        verify = read(os.path.join(MODULES, "verify.md"))
+        for piece in ("acceptance criterion", "pass or fail", "backend and frontend", "Must, Should, Nice",
+                      '"not checked"', "BASE commit", "not verified"):
+            self.assertIn(piece, verify)
+        self.assertNotIn("not verified", read(SKILL))
+
+    def test_readme_stage_replaces_handover(self):
+        self.assertFalse(os.path.exists(os.path.join(MODULES, "handover.md")))
+        text = read(os.path.join(MODULES, "readme.md"))
+        for piece in ("what the system does", "how to run it", "how to test it", "known limitations", "what changed in this run",
+                      "/se approve G5", "before ship"):
+            self.assertIn(piece, text)
+        self.assertNotIn("Thai", text)
+        self.assertNotIn("handover", read(SKILL))
+        self.assertNotIn("handover", read(os.path.join(TEMPLATE, "docs", "STATE.md")))
 
     def test_build_out_of_plan_change_stops_with_needs_human(self):
         build = read(os.path.join(MODULES, "build.md"))

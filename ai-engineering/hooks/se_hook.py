@@ -37,12 +37,12 @@ import uuid
 SCHEMA = 1
 LANES = {
     "fast": ["G0"],
-    "standard": ["G0", "G1", "G2", "G4"],
+    "standard": ["G0", "G1", "G4"],
     "controlled": ["G0", "G1", "G2", "G3", "G4", "G5"],
 }
 PRE_CODE = {
     "fast": ["G0"],
-    "standard": ["G0", "G1", "G2"],
+    "standard": ["G0", "G1"],
     "controlled": ["G0", "G1", "G2", "G3"],
 }
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
