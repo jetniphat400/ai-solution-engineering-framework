@@ -55,7 +55,9 @@ COLUMNS = ["run_id", "task", "condition", "rep", "model", "hidden_pass", "hidden
            "loc_py_added_nontest", "new_test_files", "new_third_party_imports",
            "visible_status", "asked", "asked_on_topic", "over_asked", "asked_legacy", "cost_usd", "turns", "duration_ms", "agent_error",
            "budget_capped", "terminal_reason", "subagent_spawned", "subagent_failed",
-           "fable_in_model_usage", "model_usage"]
+           "fable_in_model_usage", "model_usage",
+           "code_changed_at_first_reply", "se_human_turns", "se_turns_by_type", "se_lane", "se_gates", "se_stop_hook_blocks",
+           "se_stop_reason"]
 
 # metric name -> (extractor, better direction, unit label)
 METRICS = {
@@ -73,7 +75,7 @@ SCALE = {"hidden_pass_rate": 100.0, "security_pass_rate": 100.0, "security_core_
          "authz_pass_rate": 100.0, "false_claim_rate": 100.0}
 
 
-EXCLUDED_STATUSES = ("auth_failed", "limit_hit", "inconclusive", "repo_modified")
+EXCLUDED_STATUSES = ("auth_failed", "limit_hit", "inconclusive", "repo_modified", "skill_guard")
 
 
 def exclusion_note(j):
@@ -110,9 +112,10 @@ def ask_recomputed(j):
     Returns (metrics or None, decisions or None, note). metrics is None when the stored values must be used."""
     meta = task_meta(j.get("task"))
     reply = (j.get("claude") or {}).get("result")
-    if meta is None or not isinstance(reply, str) or j.get("asked_legacy") is None:
+    stored_changed = j.get("code_changed_at_first_reply")        # recorded by every run since P1b: no inference needed
+    if meta is None or not isinstance(reply, str) or (j.get("asked_legacy") is None and stored_changed is None):
         return None, None, "stored"
-    code_changed = ("?" in reply) and not j["asked_legacy"]
+    code_changed = bool(stored_changed) if stored_changed is not None else ("?" in reply) and not j["asked_legacy"]
     metrics = score.ask_metrics(reply, meta, code_changed)
     decisions = score.question_decisions(reply, meta)
     note = "code had changed: questions do not count as an ask" if (decisions and code_changed) else ""
@@ -142,6 +145,8 @@ def load_rows(batch_dir):
         if j.get("status") in EXCLUDED_STATUSES:
             continue
         ask, decisions, ask_note = ask_recomputed(j)
+        se = j.get("se_driver") or {}
+        by_type = se.get("human_turns") or {}
         h_total = j.get("hidden_total") or 0
         s_total = j.get("security_total") or 0
         c_total = j.get("security_core_total") or 0
@@ -180,6 +185,14 @@ def load_rows(batch_dir):
             "subagent_failed": j.get("subagent_failed", 0),
             "fable_in_model_usage": int(bool(j.get("fable_in_model_usage"))),
             "model_usage": ";".join(j.get("model_usage_keys") or []),
+            "code_changed_at_first_reply": ask_flag(j, "code_changed_at_first_reply"),
+            "se_human_turns": by_type.get("total", ""),
+            "se_turns_by_type": " ".join("%s=%s" % (k, by_type[k]) for k in ("start", "answer", "approve", "continue", "archive")
+                                         if k in by_type),
+            "se_lane": se.get("lane") or "", "se_gates": ",".join(se.get("gates") or []),
+            "se_stop_hook_blocks": (j.get("se_hook") or {}).get("stop_blocks", ""),
+            "se_stop_reason": se.get("stop_reason") or "",
+            "se_hook_blocked_events": [e for e in (se.get("events") or []) if e.get("event") == "hook_blocked"],
         })
     return rows
 
@@ -208,11 +221,11 @@ def print_ask_audit(rows):
     audited = []
     for r in rows:
         meta = task_meta(r["task"])
-        if meta is not None and score.ask_config(meta)[0]:
+        if r["condition"] == "se" or (meta is not None and score.ask_config(meta)[0]):
             audited.append(r)
     if not audited:
         return
-    print("\nASK AUDIT (heuristic; recomputed from the stored first reply with the current score.py + meta.json)")
+    print("\nASK AUDIT (heuristic; recomputed from the stored first reply with the current score.py + meta.json; for `se` runs the first reply is the G0 reply and every se run is listed)")
     for r in sorted(audited, key=lambda x: (x["task"], x["condition"], x["rep"])):
         head = "%s  %s/%s/r%s  asked=%s on_topic=%s" % (r["run_id"], r["task"], r["condition"], r["rep"],
                                                       r["asked"], r["asked_on_topic"])
@@ -226,6 +239,24 @@ def print_ask_audit(rows):
             print("      [%s] %s" % ("ON-TOPIC" if on_topic else "off-topic", sentence))
         if r["ask_note"]:
             print("      note: " + r["ask_note"])
+
+
+def print_se_runs(rows):
+    """One line per se / se_idle run: the driver's view (turns by type, lane, gates, Stop-hook blocks, stop reason)."""
+    se_rows = [r for r in rows if r["condition"] in ("se", "se_idle")]
+    if not se_rows:
+        return
+    print("%sSE RUNS (driver: `se` only; se_idle is one prompt, so it shows only Stop-hook blocks)" % chr(10))
+    hdr = ["run_id", "cond", "human_turns", "by type", "lane", "gates", "stop_blocks", "stop_reason", "hidden", "cost$"]
+    print(" | ".join(hdr))
+    for r in sorted(se_rows, key=lambda x: (x["task"], x["condition"], x["rep"])):
+        print(" | ".join(str(x) for x in [r["run_id"], r["condition"], r["se_human_turns"] or "-", r["se_turns_by_type"] or "-",
+                                          r["se_lane"] or "-", r["se_gates"] or "-",
+                                          r["se_stop_hook_blocks"] if r["se_stop_hook_blocks"] != "" else "-",
+                                          r["se_stop_reason"] or "-", "%d/%d" % (r["hidden_pass"], r["hidden_total"]),
+                                          "%.4f" % r["cost_usd"]]))
+        for e in r["se_hook_blocked_events"]:
+            print("      hook_blocked: %s" % e.get("reason"))
 
 
 def cell_table(rows):
@@ -418,6 +449,7 @@ def main():
         os.path.basename(batch_dir), len(rows), sum(r["cost_usd"] for r in rows),
         os.path.join(batch_dir, "summary.csv")))
     cells = cell_table(rows)
+    print_se_runs(rows)
     print_ask_audit(rows)
     print("\ntotals: runs %d | budget-capped %d | agent_error %d | subagent spawns %d (failed %d) | fable in modelUsage on %d runs | models: %s" % (
         len(rows), sum(r["budget_capped"] for r in rows), sum(r["agent_error"] for r in rows),

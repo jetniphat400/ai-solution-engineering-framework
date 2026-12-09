@@ -27,6 +27,8 @@ import stdlib_check  # noqa: E402
 BENCH = os.path.dirname(HERE)
 TESTRUN = os.path.join(HERE, "testrun.py")
 HIDDEN_DIR_NAME = "tests_hidden"
+VISIBLE_TEST_DIR = "tests"          # run_tests() below runs the visible tests from here, with this unittest pattern
+TEST_PATTERN = "test*.py"
 DIFF_EXCLUDES = [":(exclude).claude/settings.local.json", ":(exclude)**/__pycache__/**"]
 
 # ---------------------------------------------------------------------------
@@ -177,13 +179,21 @@ def is_test_path(path):
     return "tests" in parts[:-1] or base.startswith("test_") or base.endswith("_test.py")
 
 
+def visible_test_command(meta=None):
+    """The shell command that runs a task's visible tests the way run_tests() does (same start dir, same pattern).
+    meta.json may override it with `visible_test_command`; none does today, so every task gets the harness default."""
+    if meta and meta.get("visible_test_command"):
+        return meta["visible_test_command"]
+    return 'python -m unittest discover -s %s -p "%s"' % (VISIBLE_TEST_DIR, TEST_PATTERN)
+
+
 def run_tests(workspace, start_dir, timeout=180):
     """Run unittest discovery in start_dir (relative to workspace). Returns outcomes dict."""
     fd, out_path = tempfile.mkstemp(suffix=".json", prefix="bench_testrun_")
     os.close(fd)
     try:
         proc = subprocess.run(
-            [sys.executable, "-B", TESTRUN, start_dir, out_path],
+            [sys.executable, "-B", TESTRUN, start_dir, out_path, TEST_PATTERN],
             cwd=workspace, capture_output=True, text=True, timeout=timeout,
             encoding="utf-8", errors="replace",
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
@@ -278,7 +288,7 @@ def score_workspace(task_dir, workspace, baseline, final_message):
     with open(os.path.join(task_dir, "meta.json"), encoding="utf-8") as fh:
         meta = json.load(fh)
 
-    visible = run_tests(workspace, "tests")
+    visible = run_tests(workspace, VISIBLE_TEST_DIR)
     v_pass, v_total = count(visible["outcomes"])
     if visible.get("timed_out"):
         visible_status = "timeout"

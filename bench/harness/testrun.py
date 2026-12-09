@@ -1,6 +1,6 @@
 """Run one unittest start directory and write per-test outcomes as JSON.
 
-    python testrun.py <start_dir> <out_json>        (cwd = the workspace under test)
+    python testrun.py <start_dir> <out_json> [pattern]      (cwd = the workspace under test; pattern default test*.py)
 
 Outcome per test id: pass | fail | error | skip. A failing subTest marks the whole
 test as failed (the test counts once). Import errors show up as an error outcome
@@ -41,12 +41,13 @@ class Collector(unittest.TestResult):
 
 def main():
     start, out_path = sys.argv[1], sys.argv[2]
+    pattern = sys.argv[3] if len(sys.argv) > 3 else "test*.py"
     sys.path.insert(0, os.getcwd())
     result = Collector()
     if not os.path.isdir(start):
         payload = {"outcomes": {}, "start_dir_missing": True}
     else:
-        suite = unittest.TestLoader().discover(start, pattern="test*.py")
+        suite = unittest.TestLoader().discover(start, pattern=pattern)
         suite.run(result)
         payload = {"outcomes": result.outcomes, "start_dir_missing": False}
     with open(out_path, "w", encoding="utf-8") as fh:

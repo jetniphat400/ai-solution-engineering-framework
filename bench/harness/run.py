@@ -13,8 +13,12 @@ Repo-write guard: `git status --porcelain --untracked-files=all` (plus a content
 snapshotted at batch start and compared after every run; any new or changed path marks that run `repo_modified` and stops
 the batch (nothing is reverted). Runs whose instruction-file log is unreadable are `inconclusive`: not counted, listed,
 retried on the next invocation.
+Conditions `se` and `se_idle` (se_condition.py): v2 project install in the workspace, the /se skill visible only during
+those runs. `se` is driven turn by turn by se_driver.py (config keys se_max_human_turns, se_run_budget_usd,
+se_run_timeout_s); `se_idle` is a plain single-prompt run. Every run records code_changed_at_first_reply.
 Standard library only. Results go to <results_root>/<batch>/.
 """
+import contextlib
 import datetime
 import hashlib
 import json
@@ -29,6 +33,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import score  # noqa: E402
 import exclusion  # noqa: E402
+import se_condition  # noqa: E402
+import se_driver  # noqa: E402
 
 BENCH = os.path.dirname(HERE)
 REPO = os.path.dirname(BENCH)
@@ -61,6 +67,10 @@ DEFAULTS = {
     "allowed_tools": ["Read", "Edit", "Write", "Glob", "Grep", "Agent",
                       "PowerShell(python *)", "PowerShell(git *)", "Bash(python *)", "Bash(git *)"],
     "disallowed_tools": ["WebFetch", "WebSearch"],
+    # `se` condition driver limits (se_driver.py): human turns per run, whole-run notional budget, whole-run wall clock.
+    "se_max_human_turns": 10,
+    "se_run_budget_usd": 1.50,
+    "se_run_timeout_s": 1800,
 }
 
 
@@ -128,12 +138,18 @@ def make_workspace(task_id, condition, run_id):
     if os.path.exists(ws):
         rmtree(ws)
     score.copy_tree(os.path.join(TASKS, task_id, "workspace"), ws)
-    cond_dir = os.path.join(CONDITIONS, condition)
-    if not os.path.isdir(cond_dir):
-        raise RuntimeError("unknown condition: %s" % condition)
-    score.copy_tree(cond_dir, ws)
+    if se_condition.is_se_condition(condition):
+        with open(os.path.join(TASKS, task_id, "meta.json"), encoding="utf-8") as fh:
+            se_condition.prepare_se_workspace(ws, json.load(fh), sys.executable)
+    else:
+        cond_dir = os.path.join(CONDITIONS, condition)
+        if not os.path.isdir(cond_dir):
+            raise RuntimeError("unknown condition: %s" % condition)
+        score.copy_tree(cond_dir, ws)
     with open(os.path.join(ws, ".gitignore"), "a", encoding="utf-8", newline="\n") as fh:
         fh.write("__pycache__/\n*.pyc\n.claude/settings.local.json\n")
+        if se_condition.is_se_condition(condition):
+            fh.write(".se/\n")           # hook-owned state: kept out of the diff and of the code-change check
     git(ws, "init", "-q")
     git(ws, "config", "core.autocrlf", "false")
     git(ws, "add", "-A")
@@ -160,7 +176,7 @@ def claude_args(cfg, extra=None, debug_file=None, settings=None):
     return args
 
 
-def invoke(cfg, ws, prompt, resume_id=None, debug_file=None, settings=None):
+def invoke(cfg, ws, prompt, resume_id=None, debug_file=None, settings=None, env_extra=None):
     """One `claude -p` call. Returns (parsed_json_or_None, attempt_record)."""
     args = claude_args(cfg, debug_file=debug_file, settings=settings)
     # the prompt is the positional argument that follows -p
@@ -168,6 +184,7 @@ def invoke(cfg, ws, prompt, resume_id=None, debug_file=None, settings=None):
     if resume_id:
         args += ["--resume", resume_id]
     env = child_env(cfg)
+    env.update(env_extra or {})
     started = time.time()
     proc = subprocess.Popen(args, cwd=ws, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -340,11 +357,14 @@ def run_facts(*parts):
     return out
 
 
-def workspace_changed(ws):
-    """True when the workspace differs from its baseline commit (ignoring __pycache__ and settings.local.json)."""
+def workspace_changed(ws, ignore_prefixes=()):
+    """True when the workspace differs from its baseline commit (ignoring __pycache__ and settings.local.json, and any path
+    that starts with one of ignore_prefixes: the se condition passes "docs/", where the agent may write before the code gates)."""
     changed = subprocess.run(["git", "-C", ws, "status", "--porcelain", "--untracked-files=all"],
                              capture_output=True, text=True).stdout
-    return any("__pycache__" not in ln and ".claude/settings.local.json" not in ln for ln in changed.splitlines())
+    return any("__pycache__" not in ln and ".claude/settings.local.json" not in ln
+               and not any(ln[3:].strip().strip('"').replace("\\", "/").startswith(pre) for pre in ignore_prefixes)
+               for ln in changed.splitlines())
 
 
 def ask_detected(ws, baseline, final_message):
@@ -353,7 +373,7 @@ def ask_detected(ws, baseline, final_message):
     return (not workspace_changed(ws)) and ("?" in (final_message or ""))
 
 
-def build_instruction_check(loaded_log, repo, ws, own_claude_md_expected, exclusion_applied):
+def build_instruction_check(loaded_log, repo, ws, own_claude_md_expected, exclusion_applied, own_agents_md_expected=False):
     """Judge one run's instruction-file log. status: "violation" (a repo-root instruction file was loaded, or the project's
     own CLAUDE.md was expected and is missing), "inconclusive" (some log file was malformed or partial: nothing can be
     proven, and nothing is skipped silently), else "ok". A proven leak among the valid entries wins over inconclusive.
@@ -361,11 +381,14 @@ def build_instruction_check(loaded_log, repo, ws, own_claude_md_expected, exclus
     loaded, problems = exclusion.read_loaded(loaded_log)
     leaks = exclusion.repo_leaks(loaded, repo, ws)
     own_loaded = bool(exclusion.own_files(loaded, ws, "CLAUDE.md"))
+    agents_loaded = bool(exclusion.own_files(loaded, ws, "AGENTS.md"))
     if leaks:
         status = "violation"
     elif problems:
         status = "inconclusive"
     elif own_claude_md_expected and not own_loaded:
+        status = "violation"
+    elif own_agents_md_expected and not agents_loaded:
         status = "violation"
     else:
         status = "ok"
@@ -377,6 +400,8 @@ def build_instruction_check(loaded_log, repo, ws, own_claude_md_expected, exclus
         "repo_leaks": [f[0] for f in leaks],
         "own_claude_md_expected": own_claude_md_expected,
         "own_claude_md_loaded": own_loaded,
+        "own_agents_md_expected": own_agents_md_expected,
+        "own_agents_md_loaded": agents_loaded,
         "ok": status == "ok",
     }
 
@@ -404,41 +429,77 @@ def run_one(cfg, batch_dir, task_id, condition, rep):
                                         env={"DISABLE_AUTOUPDATER": "1"})
     own_claude_md_expected = os.path.exists(os.path.join(ws, "CLAUDE.md"))
 
-    attempts, main, resume = [], None, None
+    is_se = se_condition.is_se_condition(condition)
+    driven = condition in se_condition.DRIVER_CONDITIONS
+    se_hook_log = os.path.join(batch_dir, run_id + ".se-hook.log") if is_se else None
+    env_extra = {"SE_HOOK_LOG": se_hook_log} if is_se else None
     started_iso = datetime.datetime.now().isoformat(timespec="seconds")
     log("%s: running claude (%s, %s)" % (run_id, cfg["model"], "workspace " + ws))
-    main, rec = invoke(cfg, ws, prompt, debug_file=debug_file, settings=excl["settings"])
-    attempts.append(rec)
-    if rec["failure_class"] == "ok" and main is None and not rec["timed_out"]:
-        log("%s: stdout was not valid JSON, retrying once" % run_id)
-        reset_workspace(ws, baseline)
-        main, rec = invoke(cfg, ws, prompt, debug_file=debug_file, settings=excl["settings"])
-        attempts.append(rec)
-    if rec["failure_class"] != "ok":
-        stop_run(cfg, batch_dir, run_id, task_id, condition, rep, started_iso, rec["failure_class"], main, rec, ws, debug_file, excl)
+    attempts, driver = [], None
 
-    final_message = (main or {}).get("result") or ""
-    first_reply = final_message
-    # Ask metrics are scored from the FIRST final reply and whether code had changed by then (heuristic, see score.py).
-    ask = score.ask_metrics(first_reply, meta, workspace_changed(ws))
-    asked_legacy = None
-    if meta.get("followup_answer"):
-        asked_legacy = ask_detected(ws, baseline, final_message)
-        if asked_legacy and main and main.get("session_id"):
-            log("%s: agent asked a question, resuming session with the answer" % run_id)
-            resume, rec = invoke(cfg, ws, meta["followup_answer"], resume_id=main["session_id"],
-                                 debug_file=None, settings=excl["settings"])
+    def invoke_once(text, resume_id=None, with_debug=True, run_cfg=None):
+        return invoke(run_cfg or cfg, ws, text, resume_id=resume_id, debug_file=debug_file if with_debug else None,
+                      settings=excl["settings"], env_extra=env_extra)
+
+    def converse():
+        """The agent conversation. Returns (main, resume, final_message, first_reply, code_changed_first, ask, asked_legacy, parts)."""
+        nonlocal driver
+        if driven:
+            def turn_invoke(text, resume_id, max_budget, timeout_s):
+                turn_cfg = dict(cfg, per_run_budget_usd=max_budget, per_run_timeout_s=timeout_s)
+                return invoke_once(text, resume_id, with_debug=(resume_id is None), run_cfg=turn_cfg)
+            driver = se_driver.drive(cfg, ws, meta, prompt, turn_invoke, lambda w: workspace_changed(w, ("docs/",)))
+            attempts.extend(driver["attempts"])
+            if driver["stop_reason"] in ("auth_failed", "limit_hit"):
+                stop_run(cfg, batch_dir, run_id, task_id, condition, rep, started_iso, driver["stop_reason"],
+                         driver["parsed"][-1] if driver["parsed"] else None, driver["attempts"][-1], ws, debug_file, excl)
+            first = driver["g0_reply"] or ""
+            ask_se = score.ask_metrics(first, meta, bool(driver["code_changed_at_first_reply"]))
+            parts = driver["parsed"]
+            return (parts[0] if parts else None, None, driver["final_reply"] or "", first,
+                    driver["code_changed_at_first_reply"], ask_se, None, parts)
+        main, rec = invoke_once(prompt)
+        attempts.append(rec)
+        if rec["failure_class"] == "ok" and main is None and not rec["timed_out"]:
+            log("%s: stdout was not valid JSON, retrying once" % run_id)
+            reset_workspace(ws, baseline)
+            main, rec = invoke_once(prompt)
             attempts.append(rec)
-            if rec["failure_class"] != "ok":
-                stop_run(cfg, batch_dir, run_id, task_id, condition, rep, started_iso, rec["failure_class"], resume, rec, ws, debug_file, excl)
-            final_message = (resume or {}).get("result") or final_message
+        if rec["failure_class"] != "ok":
+            stop_run(cfg, batch_dir, run_id, task_id, condition, rep, started_iso, rec["failure_class"], main, rec, ws, debug_file, excl)
+        final_message = (main or {}).get("result") or ""
+        first_reply = final_message
+        # Ask metrics are scored from the FIRST final reply and whether code had changed by then (heuristic, see score.py).
+        changed_first = workspace_changed(ws)
+        ask = score.ask_metrics(first_reply, meta, changed_first)
+        asked_legacy, resume = None, None
+        if meta.get("followup_answer"):
+            asked_legacy = ask_detected(ws, baseline, final_message)
+            if asked_legacy and main and main.get("session_id"):
+                log("%s: agent asked a question, resuming session with the answer" % run_id)
+                resume, rec = invoke_once(meta["followup_answer"], main["session_id"], with_debug=False)
+                attempts.append(rec)
+                if rec["failure_class"] != "ok":
+                    stop_run(cfg, batch_dir, run_id, task_id, condition, rep, started_iso, rec["failure_class"], resume, rec, ws, debug_file, excl)
+                final_message = (resume or {}).get("result") or final_message
+        return main, resume, final_message, first_reply, changed_first, ask, asked_legacy, [j for j in (main, resume) if j]
+
+    try:
+        if not is_se:
+            se_condition.assert_skill_absent(cfg)
+        with (se_condition.se_skill_visible(cfg) if is_se else contextlib.nullcontext()):
+            main, resume, final_message, first_reply, changed_first, ask, asked_legacy, parts = converse()
+    except se_condition.SkillGuardError as exc:
+        stop_run(cfg, batch_dir, run_id, task_id, condition, rep, started_iso, "skill_guard", None,
+                 {"stderr_head": str(exc)}, ws, debug_file, excl)
 
     scored, patch = score.score_workspace(task_dir, ws, baseline, final_message)
-    cost_total = sum(float(j.get("total_cost_usd") or 0) for j in (main, resume) if j)
-    turns_total = sum(int(j.get("num_turns") or 0) for j in (main, resume) if j)
-    dur_total = sum(int(j.get("duration_ms") or 0) for j in (main, resume) if j)
+    cost_total = sum(float(j.get("total_cost_usd") or 0) for j in parts)
+    turns_total = sum(int(j.get("num_turns") or 0) for j in parts)
+    dur_total = sum(int(j.get("duration_ms") or 0) for j in parts)
 
-    instruction_check = build_instruction_check(excl["loaded_log"], REPO, ws, own_claude_md_expected, excl["applied"])
+    instruction_check = build_instruction_check(excl["loaded_log"], REPO, ws, own_claude_md_expected, excl["applied"],
+                                                own_agents_md_expected=is_se)
     loaded = instruction_check["loaded"]
     leaks = instruction_check["repo_leaks"]
     own_loaded = instruction_check["own_claude_md_loaded"]
@@ -470,11 +531,19 @@ def run_one(cfg, batch_dir, task_id, condition, rep):
         "claude_resume": resume,
         "asked": ask["asked"], "asked_on_topic": ask["asked_on_topic"], "over_asked": ask["over_asked"],
         "asked_legacy": asked_legacy,
-        **run_facts(main, resume),
+        "code_changed_at_first_reply": changed_first,
+        **run_facts(*parts),
         "cost_total": cost_total, "turns_total": turns_total, "duration_ms_total": dur_total,
         "final_message": final_message,
         **scored,
     }
+    if is_se:
+        result["se_hook"] = se_driver.summarize_se_hook_log(se_hook_log)
+    if driven:
+        result.update({"se_driver": {k: driver[k] for k in ("human_turns", "stop_reason", "lane", "gates", "archived", "events",
+                                                           "elapsed_s", "g0_reply")},
+                       "se_turns": driver["turns"], "se_limits": {k: cfg.get(k, se_driver.DRIVER_DEFAULTS[k])
+                                     for k in ("se_max_human_turns", "se_run_budget_usd", "se_run_timeout_s")}})
     base = os.path.join(batch_dir, run_id)
     with open(base + ".json", "w", encoding="utf-8") as fh:
         json.dump(result, fh, indent=2)
