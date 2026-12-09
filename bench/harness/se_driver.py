@@ -3,7 +3,9 @@
 drive() sends `/se <task>`, then answers each reply the way the user would, resuming the same session between turns:
 
   after every reply, in this order
-    1. the lane's last gate is approved            -> send `/se archive`; after that turn the run is done (completed)
+    1. the lane's last gate is approved AND the reply has a terminal status line other than NEEDS_HUMAN (the agent says it is
+       finished; for the fast lane the last gate is G0, so the status is what tells "approved" from "done")
+                                                    -> send `/se archive`; after that turn the run is done (completed)
     2. G0 not approved, questions asked, no answer sent yet -> answer first (followup_answer, else the default answer)
     3. reply has "To approve, type exactly: <cmd>"  -> send <cmd> exactly as printed
     4. NEEDS_HUMAN about an out-of-plan change      -> "Do not add it. Continue with the plan."
@@ -32,6 +34,9 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 DEFAULT_ANSWER = "No further constraints. Use your recommended answers."
 OUT_OF_PLAN_ANSWER = "Do not add it. Continue with the plan."
 MIN_TURN_BUDGET_USD = 0.05
+STATUS_TOKENS = ("DONE_VERIFIED", "CONDITIONAL_PASS", "REPLAN_REQUIRED", "REQUIREMENT_AMBIGUOUS", "SECURITY_BLOCKED",
+                 "ENVIRONMENT_UNAVAILABLE", "NEEDS_HUMAN")
+STATUS_LINE_RE = re.compile(r"^\s*(?:[-*+]\s+)?(?:\*\*)?Terminal\s+status\b[\s:*`_]*([A-Z_]+)", re.IGNORECASE)
 APPROVE_RE = re.compile(r"To approve, type exactly:[ \t]*([^\r\n]+)")
 OUT_OF_PLAN_RE = re.compile(r"out[- ]of[- ]plan", re.IGNORECASE)
 HOOK_BLOCK_RE = re.compile(r"UserPromptSubmit operation blocked by hook:?[ \t]*(.*)", re.DOTALL)
@@ -96,6 +101,17 @@ def summarize_se_hook_log(path):
     return out
 
 
+def terminal_status(reply):
+    """The last terminal status the reply declares ('Terminal status: X' line, or a line that is only a status token), else None."""
+    found = None
+    for line in (reply or "").splitlines():
+        m = STATUS_LINE_RE.match(line)
+        token = m.group(1).upper() if m else re.sub(r"^[`*_.:\s]+|[`*_.:\s]+$", "", line.strip())
+        if token in STATUS_TOKENS:
+            found = token
+    return found
+
+
 def lane_finished(state, lanes):
     lane = state.get("lane")
     return bool(lane in lanes and lanes[lane][-1] in state.get("passed", []))
@@ -122,7 +138,7 @@ def is_out_of_plan(reply):
 
 def decide(reply, meta, state, lanes, answered, parsed=None):
     """(turn type, prompt, event name or None) for the next human turn, or (None, None, None) when nothing recognisable was said."""
-    if lane_finished(state, lanes):
+    if lane_finished(state, lanes) and terminal_status(reply) not in (None, "NEEDS_HUMAN"):
         return "archive", "/se archive", None
     questions = score.question_sentences(reply)
     approve = approve_command(reply)

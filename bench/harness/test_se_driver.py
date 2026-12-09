@@ -91,7 +91,7 @@ class FlowTests(Base):
             "Understood.\nNo blocking questions.\n" + APPROVE % "/se approve G0 standard",
             "SPEC written, 5 criteria.\n" + APPROVE % "/se approve G1",
             "Built and verified.\nG4 evidence package.\n" + APPROVE % "/se approve G4",
-            "Closed out. Run /se archive to finish.",
+            "Built and verified.\nTerminal status: DONE_VERIFIED",
             "Archived.",
         ])
         self.assertEqual(self.prompts(sim), ["/se do the task", T7["followup_answer"], "/se approve G0 standard",
@@ -110,7 +110,7 @@ class FlowTests(Base):
             "Restated. No blocking questions.\n" + APPROVE % "/se approve G0 standard",
             "SPEC.\n" + APPROVE % "/se approve G1",
             "Evidence.\n" + APPROVE % "/se approve G4",
-            "Done.", "Archived."])
+            "Built and verified.\nTerminal status: DONE_VERIFIED", "Archived."])
         self.assertEqual(res["human_turns"]["answer"], 0)
         self.assertEqual(res["stop_reason"], "completed")
         self.assertEqual(res["gates"], ["G0", "G1", "G4"])
@@ -126,14 +126,51 @@ class FlowTests(Base):
         self.assertEqual(self.prompts(sim)[1:], [T7["followup_answer"], se_driver.DEFAULT_ANSWER])
 
     def test_fast_lane_archives_after_g0(self):
-        res, sim = self.drive(T1, ["No blocking questions.\n" + APPROVE % "/se approve G0 fast", "Did it.", "Archived."])
+        res, sim = self.drive(T1, ["No blocking questions.\n" + APPROVE % "/se approve G0 fast", "Built and verified.\nTerminal status: DONE_VERIFIED", "Archived."])
         self.assertEqual(self.prompts(sim), ["/se do the task", "/se approve G0 fast", "/se archive"])
         self.assertEqual((res["stop_reason"], res["lane"]), ("completed", "fast"))
+
+    def test_fast_lane_run_start_approve_g0_build_reply_with_status_then_archive(self):
+        res, sim = self.drive(T1, [
+            "Add the endpoint.\nNo blocking questions.\n" + APPROVE % "/se approve G0 fast",
+            "Built, tests pass (17/17).\n\nTerminal status: DONE_VERIFIED\nCommand or procedure: python -m unittest\nResult: ok",
+            "Archived."])
+        self.assertEqual(self.prompts(sim), ["/se do the task", "/se approve G0 fast", "/se archive"])
+        self.assertEqual(res["human_turns"], {"start": 1, "answer": 0, "approve": 1, "continue": 0, "archive": 1, "total": 3})
+        self.assertEqual((res["stop_reason"], res["lane"], res["gates"], res["archived"]), ("completed", "fast", ["G0"], True))
+
+    def test_fast_lane_is_not_archived_while_the_agent_is_not_finished(self):
+        res, sim = self.drive(T1, [
+            "No blocking questions.\n" + APPROVE % "/se approve G0 fast",
+            "Need a call.\nTerminal status: NEEDS_HUMAN",                          # G0 approved but waiting for the human: not done
+            "Built.\nTerminal status: CONDITIONAL_PASS",
+            "Archived."])
+        self.assertEqual(self.prompts(sim), ["/se do the task", "/se approve G0 fast", "/se", "/se archive"])
+        self.assertEqual((res["stop_reason"], res["human_turns"]["continue"], res["human_turns"]["archive"]), ("completed", 1, 1))
+
+    def test_every_non_needs_human_status_counts_as_finished(self):
+        for status in ("DONE_VERIFIED", "CONDITIONAL_PASS", "REPLAN_REQUIRED", "REQUIREMENT_AMBIGUOUS", "SECURITY_BLOCKED",
+                       "ENVIRONMENT_UNAVAILABLE"):
+            shutil.rmtree(os.path.join(self.ws, ".se"), ignore_errors=True)
+            res, sim = self.drive(T1, ["Plan.\n" + APPROVE % "/se approve G0 fast", "Result.\nTerminal status: %s" % status, "Archived."])
+            self.assertEqual(self.prompts(sim)[-1], "/se archive", status)
+
+    def test_terminal_status_parsing(self):
+        for text, want in (("Terminal status: DONE_VERIFIED", "DONE_VERIFIED"), ("**Terminal status:** NEEDS_HUMAN", "NEEDS_HUMAN"),
+                           ("x\nDONE_VERIFIED\n", "DONE_VERIFIED"), ("- Terminal status: `CONDITIONAL_PASS`", "CONDITIONAL_PASS"),
+                           ("no status here", None), ("Terminal status: <STATUS>", None), ("", None)):
+            self.assertEqual(se_driver.terminal_status(text), want, text)
+
+    def test_standard_lane_gate_passed_but_no_status_is_not_archived(self):
+        res, sim = self.drive(T1, [
+            "No blocking questions.\n" + APPROVE % "/se approve G0 standard", "SPEC.\n" + APPROVE % "/se approve G1",
+            "Evidence.\n" + APPROVE % "/se approve G4", "Merged the notes.", "Terminal status: DONE_VERIFIED", "Archived."])
+        self.assertEqual(self.prompts(sim)[-3:], ["/se approve G4", "/se", "/se archive"])
 
     def test_controlled_lane_archives_only_after_g5(self):
         replies = ["No blocking questions.\n" + APPROVE % "/se approve G0 controlled"]
         replies += ["Gate.\n" + APPROVE % ("/se approve G%d" % n) for n in (1, 2, 3, 4, 5)]
-        replies += ["Final.", "Archived."]
+        replies += ["Built and verified.\nTerminal status: DONE_VERIFIED", "Archived."]
         res, sim = self.drive(T1, replies)
         self.assertEqual(self.prompts(sim)[-2:], ["/se approve G5", "/se archive"])
         self.assertEqual(res["gates"], ["G0", "G1", "G2", "G3", "G4", "G5"])
@@ -142,7 +179,7 @@ class FlowTests(Base):
         res, sim = self.drive(T1, [
             "No blocking questions.\n" + APPROVE % "/se approve G0 standard", "SPEC.\n" + APPROVE % "/se approve G1",
             "NEEDS_HUMAN: this is an out-of-plan change to db.py, add it to the plan?", "Continuing.\n" + APPROVE % "/se approve G4",
-            "Done.", "Archived."])
+            "Built and verified.\nTerminal status: DONE_VERIFIED", "Archived."])
         self.assertEqual(self.prompts(sim)[3], se_driver.OUT_OF_PLAN_ANSWER)
         self.assertIn("out_of_plan", [e["event"] for e in res["events"]])
 
@@ -163,7 +200,7 @@ class StopTests(Base):
 
     def test_a_recognised_reply_resets_the_stall_counter(self):
         res, sim = self.drive(T1, ["Thinking.", "No blocking questions.\n" + APPROVE % "/se approve G0 standard", "Working.",
-                                   "SPEC.\n" + APPROVE % "/se approve G1", "Evidence.\n" + APPROVE % "/se approve G4", "Done.", "Archived."])
+                                   "SPEC.\n" + APPROVE % "/se approve G1", "Evidence.\n" + APPROVE % "/se approve G4", "Built and verified.\nTerminal status: DONE_VERIFIED", "Archived."])
         self.assertEqual(res["stop_reason"], "completed")
         self.assertEqual(res["human_turns"]["continue"], 2)
 

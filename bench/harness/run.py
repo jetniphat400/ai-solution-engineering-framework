@@ -588,6 +588,15 @@ def stop_run(cfg, batch_dir, run_id, task_id, condition, rep, started_iso, statu
     raise BatchStop(status, run_id)
 
 
+def worst_case_run_cost(cfg, condition):
+    """What one run may still spend beyond what the batch has spent so far. An `se` run is several claude calls sharing one
+    run budget (se_run_budget_usd), so that whole budget is its worst case, not one call's cap. Other conditions: 0, which keeps
+    the plain "stop once the batch budget is spent" check."""
+    if condition in se_condition.DRIVER_CONDITIONS:
+        return float(cfg.get("se_run_budget_usd", se_driver.DRIVER_DEFAULTS["se_run_budget_usd"]))
+    return 0.0
+
+
 def batch_spend(batch_dir):
     total = 0.0
     for name in os.listdir(batch_dir):
@@ -741,7 +750,9 @@ def execute(cfg, runner=None, version_fn=None, snapshot_fn=None):
                 log("max_runs (%d) reached; stopping so the caller can resume (finished runs are skipped)" % cfg["max_runs"])
                 inv["stop_reason"] = "max_runs"
                 break
-            if batch_spend(batch_dir) >= cfg["budget_usd"]:
+            spend_now = batch_spend(batch_dir)
+            worst_case = worst_case_run_cost(cfg, condition)
+            if spend_now >= cfg["budget_usd"] or (worst_case and spend_now + worst_case > cfg["budget_usd"]):
                 skipped_budget.append((task_id, condition, rep))
                 continue
             executed += 1

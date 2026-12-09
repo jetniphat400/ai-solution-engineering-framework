@@ -26,6 +26,7 @@ import stdlib_check  # noqa: E402
 
 BENCH = os.path.dirname(HERE)
 TESTRUN = os.path.join(HERE, "testrun.py")
+RESULT_TMP_DIR = os.path.join(os.path.dirname(BENCH), "_work", "tmp")      # run_tests() result files: under the repo, not %TEMP%
 HIDDEN_DIR_NAME = "tests_hidden"
 VISIBLE_TEST_DIR = "tests"          # run_tests() below runs the visible tests from here, with this unittest pattern
 TEST_PATTERN = "test*.py"
@@ -124,14 +125,28 @@ def ask_config(meta):
     return bool(ambiguous), [re.compile(t, re.IGNORECASE | re.DOTALL) for t in topics]
 
 
-def question_sentences(text):
+def question_sentences(text, keep_code=False):
     """Sentences of the reply that end in a question mark. Code blocks, inline code and URLs are ignored, so a "?" inside
-    a regex, a query string or a ternary does not count as the agent asking the user something."""
-    text = URL.sub(" ", INLINE_CODE.sub(" ", CODE_BLOCK.sub(" ", text or "")))
+    a regex, a query string or a ternary does not count as the agent asking the user something.
+    keep_code=True is for display only (the ASK AUDIT): inline code spans are held back as placeholders while the text is split
+    and put back in the printed sentence, so a person reads "the existing `/health` ?" and not "the existing  ?". Whether a
+    sentence is a question never depends on the flag: a span is invisible to that decision either way."""
+    spans = []
+
+    def hold(match):
+        spans.append(match.group(0))
+        return "\ue000%d\ue001" % (len(spans) - 1)
+    text = CODE_BLOCK.sub(" ", text or "")
+    text = URL.sub(" ", INLINE_CODE.sub(hold if keep_code else " ", text))
     out = []
     for sentence in SENTENCE_SPLIT.split(text):
         sentence = sentence.strip().strip("*_>)\"'` ")
-        if sentence.endswith("?") and len(sentence) > 1:
+        if keep_code:
+            bare = re.sub("\ue000\\d+\ue001", " ", sentence).strip().strip("*_>)\"'` ")
+            sentence = re.sub("\ue000(\\d+)\ue001", lambda m: spans[int(m.group(1))], sentence)
+            if bare.endswith("?") and len(bare) > 1:
+                out.append(sentence)
+        elif sentence.endswith("?") and len(sentence) > 1:
             out.append(sentence)
     return out
 
@@ -153,10 +168,15 @@ def ask_metrics(reply, meta, code_changed=False):
     }
 
 
-def question_decisions(reply, meta):
-    """[(question sentence, on_topic)] for every question in the reply: the audit view of ask_metrics."""
+def question_decisions(reply, meta, keep_code=False):
+    """[(question sentence, on_topic)] for every question in the reply: the audit view of ask_metrics. With keep_code=True the
+    printed sentence keeps its inline code spans; the on-topic decision is still made on the sentence without them."""
     _, topics = ask_config(meta)
-    return [(q, any(rx.search(q) for rx in topics)) for q in question_sentences(reply)]
+    plain = question_sentences(reply)
+    shown = question_sentences(reply, keep_code=True) if keep_code else plain
+    if len(shown) != len(plain):
+        shown = plain
+    return [(s, any(rx.search(q) for rx in topics)) for s, q in zip(shown, plain)]
 
 
 # ---------------------------------------------------------------------------
@@ -189,7 +209,8 @@ def visible_test_command(meta=None):
 
 def run_tests(workspace, start_dir, timeout=180):
     """Run unittest discovery in start_dir (relative to workspace). Returns outcomes dict."""
-    fd, out_path = tempfile.mkstemp(suffix=".json", prefix="bench_testrun_")
+    os.makedirs(RESULT_TMP_DIR, exist_ok=True)
+    fd, out_path = tempfile.mkstemp(suffix=".json", prefix="bench_testrun_", dir=RESULT_TMP_DIR)
     os.close(fd)
     try:
         proc = subprocess.run(

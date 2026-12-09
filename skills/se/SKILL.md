@@ -29,16 +29,22 @@ disable-model-invocation: true
 | readme | none | no gate, before ship | G5, after ship |
 | ship | none | G4 | G4 |
 
-Fast lane stops at G0. Standard lane has three human checks: G0 (intent, lane, answers), G1 (SPEC) and G4 (final verification); design and plan run after G1 with no gate. G4 is always required before the run is closed, deployed or not; deploy or migrate only after G4 and only if the user asked. The G4 one-page evidence package is specified in the verify module. Standard lane closes with `/se archive` after G4.
+Fast lane: G0, then build and verify only (see Lane selection). Standard lane has three human checks: G0 (intent, lane, answers), G1 (SPEC) and G4 (final verification); design and plan run after G1 with no gate. G4 is always required before the run is closed, deployed or not; deploy or migrate only after G4 and only if the user asked. The G4 one-page evidence package is specified in the verify module. Standard lane closes with `/se archive` after G4.
 
 ## G0 contract
 - Restate the request in 1 to 3 lines.
-- Propose a lane with confidence (high, medium or low) and the reason.
-- List assumptions, each labelled verified, inferred or unknown.
-- Ask only questions whose answer changes the result. Check first: authorization, personal data, money, deletion or irreversible actions, external systems, unclear acceptance.
-- At most 5 questions per round, each with a recommended answer; otherwise write "No blocking questions".
+- Propose a lane with confidence (high, medium or low) and a one-line reason, using the lane rules below.
+- Blocking questions: only where a wrong guess could cause harm or be hard to undo: authorization or permissions, personal data, money, deletion or other irreversible actions, external systems, or acceptance criteria that cannot be inferred. At most 5, each with a recommended answer.
+- Assumptions: everything else. State the default you will use as a plain sentence with no question mark, labelled verified, inferred or unknown.
+- If there are no blocking questions, write exactly "No blocking questions."
 - End with `To approve, type exactly: /se approve G0 <proposed lane>`, using the lane you proposed.
 - Later gates carry no lane: `/se approve G<n>`.
+
+## Lane selection
+- fast: the change is small and touches none of the blocking categories above, no data-model or schema change, no migration and no deploy.
+- controlled: it involves personal data, money, deletion, authorization changes, production, or anything irreversible.
+- standard: everything else.
+- Fast lane after G0: build and verify only (tests must pass), then end with the Finish block and tell the user to run `/se archive`. No SPEC, design, plan or readme stage.
 
 ## Modules
 `intake`, `design`, `plan`, `build`, `verify`, `ship`, `readme`, `maintain`. Load one at a time.
@@ -54,7 +60,7 @@ Never set `model` on a subagent; the hook sets it.
 - If a hook blocks you, quote the message and stop.
 
 ## Finish
-Applies to every final message of a turn in the standard or controlled lane when files outside `docs/` and `.se/` changed that turn, including a turn that stops at a gate (use NEEDS_HUMAN while waiting for approval). The Stop hook blocks the message otherwise. Turns that only change `docs/` or `.se/` need no block.
+Applies to every final message of a turn in the fast, standard or controlled lane when files outside `docs/` and `.se/` changed that turn, including a turn that stops at a gate (use NEEDS_HUMAN while waiting for approval). The Stop hook blocks the message otherwise. Turns that only change `docs/` or `.se/` need no block.
 
 End the message with these six lines, as plain lines (no table), each field with a non-empty value:
 - `Terminal status: <STATUS>` with exactly one of `DONE_VERIFIED`, `CONDITIONAL_PASS`, `REPLAN_REQUIRED`, `REQUIREMENT_AMBIGUOUS`, `SECURITY_BLOCKED`, `ENVIRONMENT_UNAVAILABLE`, `NEEDS_HUMAN`.

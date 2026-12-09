@@ -1,7 +1,7 @@
 # Stage: intake
 
 - Do the G0 contract from SKILL.md. Stop at G0 and wait for the hook to confirm.
-- After G0 (fast lane): stop here. Do the work only inside the approved request and report.
+- After G0 (fast lane): no SPEC, design, plan, readme or ship stage. Write a failing test first, make the change, run the test commands from `AGENTS.md` (tests must pass), then end with the Finish block from SKILL.md and tell the user to run `/se archive`.
 - After G0 (standard, controlled): use the headings already in `docs/SPEC.md`; if the file is missing, create it with the same headings.
 - Fill `docs/SPEC.md`:
   - each requirement gets at least one testable acceptance criterion

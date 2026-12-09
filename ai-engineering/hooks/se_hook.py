@@ -1043,7 +1043,7 @@ def handle_stop(data, project):
         exists, state = False, None            # the state file went away between the check and the read: no run
     except OSError as exc:                     # includes DeadlineExceeded: state.json is locked, the lane cannot be known
         exists, state, unreadable = True, None, exc
-    if unreadable is None and (not exists or state is None or state.get("lane") not in ("standard", "controlled")):
+    if unreadable is None and (not exists or state is None or state.get("lane") not in ("fast", "standard", "controlled")):
         return None, "stop: not active"
     sid = data.get("session_id")
     current = None if unreadable is not None else git_status(project)

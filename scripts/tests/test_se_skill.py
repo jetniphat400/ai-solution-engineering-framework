@@ -156,7 +156,7 @@ class FinishInstructionTests(unittest.TestCase):
 
     def test_finish_section_states_when_it_applies(self):
         text = read(SKILL).split("## Finish", 1)[1]
-        for phrase in ("standard or controlled", "outside `docs/` and `.se/`", "gate"):
+        for phrase in ("fast, standard or controlled", "outside `docs/` and `.se/`", "gate"):
             self.assertIn(phrase, text)
 
 
@@ -245,6 +245,52 @@ class ConsistencyTests(unittest.TestCase):
                       '"not checked"', "BASE commit", "not verified"):
             self.assertIn(piece, verify)
         self.assertNotIn("not verified", read(SKILL))
+
+    def section(self, title):
+        return read(SKILL).split("## " + title, 1)[1].split("\n## ", 1)[0]
+
+    def test_g0_contract_separates_blocking_questions_from_assumptions(self):
+        g0 = self.section("G0 contract")
+        blocking = next(l for l in g0.splitlines() if l.startswith("- Blocking questions"))
+        for category in ("authorization or permissions", "personal data", "money", "deletion or other irreversible actions",
+                         "external systems", "acceptance criteria that cannot be inferred"):
+            self.assertIn(category, blocking)
+        self.assertIn("At most 5, each with a recommended answer", blocking)
+        assumptions = next(l for l in g0.splitlines() if l.startswith("- Assumptions"))
+        self.assertIn("plain sentence with no question mark", assumptions)
+        for label in ("verified", "inferred", "unknown"):
+            self.assertIn(label, assumptions)
+        self.assertIn('write exactly "No blocking questions."', g0)
+        self.assertNotIn("Ask only questions", g0)
+        self.assertIn("To approve, type exactly: /se approve G0 <proposed lane>", g0)      # the approve line rule is unchanged
+        self.assertIn("Later gates carry no lane", g0)
+        self.assertIn("one-line reason", g0)
+
+    def test_lane_selection_criteria(self):
+        lanes = {l.split(":", 1)[0][2:]: l for l in self.section("Lane selection").splitlines() if l.startswith("- ") and ":" in l}
+        fast, controlled, standard = lanes["fast"], lanes["controlled"], lanes["standard"]
+        for piece in ("small", "none of the blocking categories", "no data-model or schema change", "no migration", "no deploy"):
+            self.assertIn(piece, fast)
+        for piece in ("personal data", "money", "deletion", "authorization changes", "production", "irreversible"):
+            self.assertIn(piece, controlled)
+        self.assertIn("everything else", standard)
+
+    def test_fast_lane_flow_is_build_verify_finish_archive(self):
+        fast = next(l for l in self.section("Lane selection").splitlines() if l.startswith("- Fast lane after G0"))
+        for piece in ("build and verify only", "tests must pass", "Finish block", "`/se archive`",
+                      "No SPEC, design, plan or readme stage"):
+            self.assertIn(piece, fast)
+        intake = next(l for l in read(os.path.join(MODULES, "intake.md")).splitlines() if "(fast lane)" in l)
+        for piece in ("no SPEC, design, plan, readme or ship stage", "failing test first", "tests must pass", "Finish block",
+                      "`/se archive`"):
+            self.assertIn(piece, intake)
+        # the table gives the fast lane no gate after G0, and the hook enforces the Finish evidence for the fast lane too
+        rows = {l.split("|")[1].strip(): [c.strip() for c in l.split("|")[2:-1]] for l in self.section("Stages and gates").splitlines()
+                if l.startswith("| ") and not l.startswith("| Stage") and not l.startswith("|---")}
+        self.assertEqual(rows["intake (after maintain, for /se maintain)"][0], "G0")
+        for stage in ("design", "plan", "build", "verify", "readme", "ship"):
+            self.assertEqual(rows[stage][0], "none", stage)
+        self.assertEqual(load_hook().LANES["fast"], ["G0"])
 
     def test_readme_stage_replaces_handover(self):
         self.assertFalse(os.path.exists(os.path.join(MODULES, "handover.md")))

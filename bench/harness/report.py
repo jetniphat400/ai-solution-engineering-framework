@@ -117,7 +117,7 @@ def ask_recomputed(j):
         return None, None, "stored"
     code_changed = bool(stored_changed) if stored_changed is not None else ("?" in reply) and not j["asked_legacy"]
     metrics = score.ask_metrics(reply, meta, code_changed)
-    decisions = score.question_decisions(reply, meta)
+    decisions = score.question_decisions(reply, meta, keep_code=True)
     note = "code had changed: questions do not count as an ask" if (decisions and code_changed) else ""
     return metrics, decisions, note
 

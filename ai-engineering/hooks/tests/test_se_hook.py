@@ -729,10 +729,44 @@ class StopTests(Base):
         self.write("docs/plan.md", "plan\n")
         self.assertIsNone(self.stop("docs written"))
 
-    def test_fast_lane_not_active(self):
+    def governed_fast(self):
         self.init_repo()
         self.start()
         self.advance("G0", lane="fast")
+        self.ups("go on")            # fresh baseline after the .se files exist
+
+    def test_fast_lane_blocks_code_change_without_evidence(self):
+        self.governed_fast()
+        self.write("src/app.py", "x = 1\n")
+        out = self.stop("All done.")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("Terminal status", out["reason"])
+        self.assertIn("files outside docs/ changed this turn", out["reason"])
+
+    def test_fast_lane_passes_with_status_and_five_fields(self):
+        self.governed_fast()
+        self.write("src/app.py", "x = 1\n")
+        self.assertIsNone(self.stop(GOOD_REPORT))
+
+    def test_fast_lane_docs_only_and_no_change_turns_need_no_evidence(self):
+        self.governed_fast()
+        self.assertIsNone(self.stop("just chatting"))
+        self.write("docs/notes.md", "notes\n")
+        self.assertIsNone(self.stop("docs written"))
+
+    def test_fast_lane_block_cap_then_warning_as_in_standard(self):
+        self.governed_fast()
+        self.write("src/app.py", "x\n")
+        self.assertEqual(self.stop("nope")["decision"], "block")
+        self.assertEqual(self.stop("nope")["decision"], "block")
+        third = self.stop("nope")
+        self.assertNotIn("decision", third)
+        self.assertIn("systemMessage", third)
+        self.assertEqual(self.stop("nope")["decision"], "block")   # counter restarted after the warning
+
+    def test_lane_not_yet_approved_is_not_active_even_with_a_fast_request(self):
+        self.init_repo()
+        self.start()
         self.ups("go")
         self.write("src/app.py", "x\n")
         self.assertIsNone(self.stop("done"))
